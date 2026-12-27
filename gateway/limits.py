@@ -66,8 +66,12 @@ def model_allowed(caller: Caller, provider: str | None, model: str) -> bool:
     """`provider` is None when `model` is a route alias."""
     if not caller.allowed_models:
         return True
-    names = [model, f"{provider}/{model}"] if provider else [model]
-    return any(fnmatchcase(name, entry) for entry in caller.allowed_models for name in names)
+    # An entry with a slash always names the provider. Matching it against a bare model too
+    # would let `groq/*` admit a model called `groq/x` on some other provider.
+    return any(
+        fnmatchcase(f"{provider}/{model}" if provider and "/" in entry else model, entry)
+        for entry in caller.allowed_models
+    )
 
 
 async def check(caller: Caller, request: ChatCompletionRequest) -> None:

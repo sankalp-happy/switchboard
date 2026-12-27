@@ -47,7 +47,8 @@ class CreateClientRequest(BaseModel):
     allowed_models: list[Pattern] | None = Field(
         None, max_length=200,
         description="Route aliases, model names or provider/model, with * ? [] wildcards. "
-        "Case-sensitive. Empty or null = all.",
+        "An entry with a slash always starts with the provider. Case-sensitive. "
+        "Empty or null = all.",
     )
     expires_at: Annotated[AwareDatetime, AfterValidator(_utc)] | None = Field(
         None, description="With a UTC offset. Null = never."
