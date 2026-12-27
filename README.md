@@ -4,158 +4,102 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 
-**A highly available, multi-provider LLM operations gateway with semantic caching, automatic key rotation, and production-grade observability.**
+**A self-hosted gateway between your applications and LLM providers.**
 
-SwitchBoard sits between your client applications and upstream LLM providers, offering a unified OpenAI-compatible API while reducing cost via semantic caching and improving reliability through intelligent multi-key routing with automatic failover.
+Your applications talk to one address, with one token each. SwitchBoard holds the provider keys,
+chooses a key and a provider for every request, moves on to the next one when a call fails, and
+records what each request cost.
 
----
+- **One endpoint, three API formats.** OpenAI chat completions, OpenAI Responses and Anthropic
+  Messages. Clients of any of them can use any provider.
+- **Your choice of provider.** Groq, Google and Anthropic are built in. Any other service with an
+  OpenAI-compatible API can be added by name and URL, while the gateway runs.
+- **Key rotation and failover.** Store several keys per provider. The key with the most quota left
+  goes first. A model alias can list several providers to try in order, or by weight.
+- **Client tokens with limits.** Give each application its own token, with requests and tokens per
+  minute, a daily or monthly budget, a list of allowed models and an expiry date.
+- **Response cache.** Repeated questions are answered from Redis, separately for each caller.
+  With a Google key, questions that mean the same also match.
+- **Costs and monitoring.** A log of every request without its text, spend per model and client, a
+  web dashboard, Prometheus metrics, a Grafana dashboard and webhook alerts.
 
-## Features
-
-- **OpenAI-Compatible API** — `/v1/chat/completions` works with any OpenAI client library, including streaming, tool calling and content parts; see [Limitations](#limitations).
-- **Semantic Caching** — Embedding-based similarity cache (powered by Google Gemini embeddings + Redis) that returns cached responses for semantically similar prompts, saving tokens and latency. Sends prompt text to Google; see [Data handling](#data-handling). Optional — leave `GOOGLE_API_KEY` unset to disable.
-- **Automatic Key Rotation** — Register multiple API keys per provider; the router picks the key with the most remaining quota and automatically fails over on 429 rate limits or auth errors.
-- **Per-Request Provider Selection** — Optionally set `provider` in the request body to target a specific vendor.
-- **Bring Your Own Provider** — Groq, Google and Anthropic are built in. Add any other OpenAI-compatible service with a name and a base URL; see [Add your own provider](#add-your-own-provider).
-- **Encrypted Key Storage** — API keys are encrypted at rest with Fernet (AES-128-CBC) and stored in SQLite.
-- **Rate-Limit Awareness** — Parses provider rate-limit headers in real time, tracks per-key quotas, and runs a background sweeper to reset expired windows.
-- **Admin API & Dashboard** — Full CRUD for API keys, provider health summaries, and stats via REST endpoints + a retro-industrial web dashboard (static HTML/CSS/JS served by nginx).
-- **Prometheus + Grafana Observability** — Pre-configured dashboards tracking cache hit rates, provider latency, key switches, and token throughput.
-
----
-
-## Tech Stack
-
-| Layer               | Technology                                  |
-| ------------------- | ------------------------------------------- |
-| API Framework       | FastAPI + Uvicorn                           |
-| Cache               | Redis 7 (async via `redis-py`)              |
-| Embeddings          | Google Gemini (`gemini-embedding-001`)      |
-| LLM Providers       | Groq, Google, Anthropic, any OpenAI-compatible service |
-| Key Storage         | SQLite + Fernet encryption (`cryptography`) |
-| Schemas / Validation| Pydantic v2                                 |
-| Admin UI            | Static HTML/CSS/JS + nginx (reverse proxy)  |
-| Metrics             | Prometheus + Grafana                        |
-| HTTP Client         | HTTPX (async)                               |
-| Testing             | pytest + pytest-asyncio                     |
-| Containerisation    | Docker + Docker Compose                     |
-| Language            | Python 3.11+                                |
+Version 0.2.0 is the latest release. This page describes the current code; the
+[changelog](CHANGELOG.md) lists what is not released yet. See also [Limitations](#limitations).
 
 ---
 
-## Architecture
+## Try it in one command
 
-```
-┌──────────────┐
-│  Client App  │
-└──────┬───────┘
-       │  POST /v1/chat/completions
-       ▼
-┌──────────────────────────────────────────────┐
-│              SwitchBoard Gateway              │
-│                                              │
-│  ┌────────────┐   ┌───────────────────────┐  │
-│  │  Semantic   │──▶│  Redis (embeddings +  │  │
-│  │   Cache     │◀──│   cached responses)   │  │
-│  └─────┬──────┘   └───────────────────────┘  │
-│        │ miss                                │
-│        ▼                                     │
-│  ┌────────────┐   ┌───────────────────────┐  │
-│  │   Router    │──▶│  Key Manager (SQLite  │  │
-│  │  (failover) │◀──│   + Fernet encrypt)   │  │
-│  └─────┬──────┘   └───────────────────────┘  │
-│        │                                     │
-│        ▼                                     │
-│  ┌────────────┐                              │
-│  │  Provider   │  LLM provider APIs          │
-│  │  Adapter    │─────────────────────────▶   │
-│  └────────────┘                              │
-└──────────────────────────────────────────────┘
-       │
-       ▼
-┌──────────────┐   ┌──────────────┐
-│  Prometheus  │──▶│   Grafana    │
-└──────────────┘   └──────────────┘
-```
-
----
-
-## Prerequisites
-
-- **Docker** and **Docker Compose v2** — that's all you need for the Quick Start below
-- **Python 3.11+** — only for local development without Docker
-
-Provider keys are optional at install time; you can add them any time from the Admin UI:
-
-- **Groq** — [console.groq.com](https://console.groq.com) (chat completions)
-- **Google AI** — [aistudio.google.com](https://aistudio.google.com) (chat completions and semantic-cache embeddings)
-- **Anthropic** — [console.anthropic.com](https://console.anthropic.com) (chat completions)
-
-Only `GROQ_API_KEY` is copied from `.env` into the gateway's key store. To send completions to
-Google or Anthropic, add their keys in the Admin UI, even if you gave them to `setup.sh`.
-
-Without `GOOGLE_API_KEY` the gateway still starts and serves requests — it just runs with
-the semantic cache disabled, and every response reports `X-Cache: MISS`.
-
----
-
-## Quick Start (one command)
+You need Python 3.11 or newer. Docker, Redis and provider keys are not needed.
 
 ```bash
 git clone https://github.com/sankalp-happy/switchboard.git
 cd switchboard
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python scripts/demo.py
+```
+
+The last command starts the gateway, the dashboard and a pretend provider, and keeps sending
+requests. It prints a link and an admin token to log in with. The database is temporary and your
+`.env` is not used.
+
+---
+
+## Deploy it
+
+You need Docker with Docker Compose v2.
+
+```bash
 ./setup.sh
 ```
 
-`setup.sh` verifies your Docker install, generates the `ENCRYPTION_KEY`, access tokens and
-passwords for you, prompts for provider keys, writes `.env`, brings the stack up, and waits
-until the gateway reports healthy. It then prints your URLs and tokens.
+The script generates all secrets, asks for provider keys (optional), writes `.env`, starts the
+containers and waits until the gateway is healthy. Then it prints the addresses and tokens. You can
+run it again at any time: it keeps the values already in `.env`.
 
-It is safe to re-run. Existing `.env` values are reused (never overwritten), and the file
-is backed up only when something actually changes.
+| Service     | Default address         | Log in with |
+| ----------- | ----------------------- | ----------- |
+| Gateway     | <http://localhost:8000> | A client token |
+| Dashboard   | <http://localhost:3000> | An entry of `ADMIN_TOKENS` |
+| Prometheus  | <http://localhost:9090> | Nothing |
+| Grafana     | <http://localhost:3001> | User `admin`, password `GRAFANA_ADMIN_PASSWORD` |
 
-**Upgrading an existing checkout?** `GRAFANA_ADMIN_PASSWORD` is now required — a bare
-`docker compose up` aborts with a named error until it is set. Re-run `./setup.sh` to
-generate it; every value already in your `.env` is kept as-is.
+If a port is taken, the script chooses another one, saves it in `.env` and prints it. If the start
+fails, it writes the logs to `setup-failure-<timestamp>.log` and removes the containers it started.
 
-| Flag                | Effect                                                       |
-| ------------------- | ------------------------------------------------------------ |
-| `--minimal`         | Gateway + Redis + Admin UI only (skips Prometheus & Grafana)  |
-| `--yes`             | Non-interactive; reads keys from the environment or `.env`    |
-| `--rebuild`         | Force a no-cache image rebuild                                |
-| `--dry-run`         | Run all checks and write `.env`, but don't start containers   |
-| `--keep-on-failure` | Leave containers running after a failure, for live debugging  |
-| `--no-color`        | Plain output, no ANSI escapes                                 |
-| `--help`            | Show all options                                              |
+| Flag                | Effect |
+| ------------------- | ------ |
+| `--minimal`         | Gateway, Redis and dashboard only, without Prometheus and Grafana |
+| `--yes`             | Ask nothing. Takes values from the environment or `.env` |
+| `--rebuild`         | Build the images without Docker's cache |
+| `--dry-run`         | Run the checks and write `.env`, but start nothing |
+| `--keep-on-failure` | Leave the containers running after a failure |
+| `--no-color`        | Plain output |
+| `--help`            | Show all options |
 
-### Port conflicts
+Check that it runs:
 
-If a port it needs is already taken, setup **remaps** rather than fighting for it. It never
-kills another process — including Docker itself, which owns every published port on macOS.
-
+```bash
+curl http://localhost:8000/health
+# {"status":"ok","version":"0.2.0","cache":"ok"}
 ```
-▲ Gateway port 8000 is in use by Python (pid 68964).
-▲ Gateway moved to port 8001 (saved in .env).
-```
 
-The chosen ports are written to `.env` as `GATEWAY_PORT`, `ADMIN_UI_PORT`,
-`PROMETHEUS_PORT` and `GRAFANA_PORT`, and the summary prints the real URLs. They persist
-across runs so your URLs stay stable — edit `.env` to move a service back.
+`/health` always answers 200 while the process runs. `cache` is `unavailable` when Redis does not
+answer; requests are then served without the cache. `/ready` answers 503 when the database does not
+work. Neither needs a token.
 
-Containers left behind by an earlier interrupted run are *ours*, so setup clears them
-automatically before starting (`docker compose down --remove-orphans`). Your database
-volume is never touched.
+The gateway speaks plain HTTP. Put a reverse proxy with TLS in front of it before you use it over a
+network. [docs/deployment.md](docs/deployment.md) describes the containers, and
+[SECURITY.md](SECURITY.md) how to run them safely.
 
-### If setup fails
-
-Containers started by the run are rolled back automatically, so a failed install never
-leaves ports occupied. The full logs are written to `setup-failure-<timestamp>.log` first,
-so the cleanup doesn't cost you the evidence. Use `--keep-on-failure` to debug live instead.
+**Upgrading?** Read the behaviour changes in the [changelog](CHANGELOG.md), then run `./setup.sh`
+again. The database is updated at startup.
 
 <details>
-<summary>Manual setup (without the script)</summary>
+<summary>Manual setup, without the script</summary>
 
-Create `.env` and generate the five required secrets into it:
+Create `.env` and generate the five required secrets:
 
 ```bash
 cp .env.example .env
@@ -168,443 +112,467 @@ Prometheus reads its admin token from a file, which must exist before the first 
 
 ```bash
 sed -n 's/^ADMIN_TOKENS=//p' .env | tr -d '\n' > prometheus/scrape_token
-```
-
-```bash
 docker compose up --build
 ```
 
 </details>
 
-### Verify
+---
 
-| Service         | URL                          |
-| --------------- | ---------------------------- |
-| Gateway API     | http://localhost:8000        |
-| Health Check    | http://localhost:8000/health  |
-| API Docs (Swagger) | http://localhost:8000/docs |
-| Admin UI        | http://localhost:3000         |
-| Prometheus      | http://localhost:9090         |
-| Grafana         | http://localhost:3001         |
+## Set it up
 
-Confirm the gateway is up. `/health` is deliberately open, so this needs no token:
+Everything here can be done in the dashboard. The commands do the same with the
+[admin API](#admin-api).
 
 ```bash
-curl http://localhost:8000/health
-# {"status":"ok","version":"0.2.0","cache":"ok"}
+GATEWAY=http://localhost:8000
+ADMIN_TOKEN="one-entry-of-ADMIN_TOKENS"
 ```
 
-The `cache` field reports whether Redis answered a ping at startup: `ok`, `unavailable`,
-or `unknown` before the probe has run. It tracks Redis only — a missing `GOOGLE_API_KEY`
-disables semantic caching but still shows `ok` here, because Redis itself is fine. The
-endpoint returns 200 either way, so a degraded cache does not fail a container
-healthcheck; check the field, not the status code.
+**1. Add a provider key.** Repeat this for more keys or providers.
 
-Grafana logs in as `admin` with the password `setup.sh` generates into `.env` as
-`GRAFANA_ADMIN_PASSWORD` and prints in the summary. Anonymous dashboard access is off.
+```bash
+curl $GATEWAY/admin/keys \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"provider": "anthropic", "api_key": "sk-ant-...", "label": "team key"}'
+```
+
+Of the keys in `.env`, only `GROQ_API_KEY` is copied into the gateway's key store. Add Google and
+Anthropic keys as shown, even if you gave them to `setup.sh`.
+
+To use another service, such as OpenAI, Mistral, or Ollama on your own machine, first add it as a
+provider. `base_url` is the one you would give an OpenAI client. A server that needs no key still
+needs a placeholder, such as `none`.
+
+```bash
+curl $GATEWAY/admin/providers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'
+```
+
+In Docker, `localhost` is the gateway's own container. See [docs/providers.md](docs/providers.md).
+
+**2. Create a model alias** (optional). Clients send `smart` as the model. The gateway tries the
+targets in order.
+
+```bash
+curl -X PUT $GATEWAY/admin/routes/smart \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"targets": [{"provider": "anthropic", "model": "claude-sonnet-5-6"},
+                   {"provider": "google", "model": "gemini-4-neon"}]}'
+```
+
+With `"strategy": "weighted"`, each target's `weight` decides how often it goes first.
+
+**3. Create a client token** for each application. Every limit is optional.
+
+```bash
+curl $GATEWAY/admin/clients \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "my-app", "rpm_limit": 60, "budget_usd": 20, "budget_period": "month"}'
+```
+
+The answer contains the token, which starts with `sb-`. It is shown only this once, because the
+gateway stores a hash of it. A token with a budget can only use models that have a price; add
+missing ones under Prices. The entries of `CLIENT_TOKENS` in `.env` also work, without any limits.
 
 ---
 
-## Local Development (without Docker)
+## Connect a client
 
-### 1. Create a virtual environment
+`model` can be:
 
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-```
+- an alias, such as `smart`;
+- `provider/model`, such as `groq/openai/gpt-oss-20b`;
+- a plain model name, which goes to the default provider (`SWITCHBOARD_PROVIDER`), or to the one
+  named in the extra body field `provider`.
 
-### 2. Install dependencies
+`GET /v1/models` lists the aliases and models a token may use.
 
-```bash
-pip install -r requirements-dev.txt
-```
-
-`requirements-dev.txt` pulls in `requirements.txt` and adds the test runner, so it is
-the only file you need for local development. Use `requirements.txt` alone if you want
-a runtime-only install; that is what the Docker image does, which keeps `pytest` out of
-the production container.
-
-### 3. Start Redis
+**curl**
 
 ```bash
-# Using Docker
-docker run -d --name switchboard-redis -p 6379:6379 redis:7-alpine
-
-# Or use a locally installed Redis
-redis-server
+curl http://localhost:8000/v1/chat/completions \
+  -H "Authorization: Bearer $CLIENT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"model": "smart", "messages": [{"role": "user", "content": "What is the capital of France?"}]}'
 ```
 
-### 4. Set environment variables
-
-```bash
-export GROQ_API_KEY="gsk_..."      # copied into the key store on first start
-export GOOGLE_API_KEY="AIza..."    # optional: turns on the semantic cache
-export ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
-export REDIS_URL="redis://localhost:6379/0"
-
-# Required. The gateway refuses to start without these — an unset token must
-# never silently mean "no authentication". setup.sh generates them for you on
-# the Docker path; on this path, generate them yourself:
-export ADMIN_TOKENS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-export CLIENT_TOKENS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-
-# Print them — you will need the admin token to unlock the dashboard.
-echo "admin:  $ADMIN_TOKENS"
-echo "client: $CLIENT_TOKENS"
-```
-
-**Authentication.** Every route except `/health` and the empty `/docs` page requires a bearer
-token. `ADMIN_TOKENS` guards `/admin/*`, `/metrics` and `/openapi.json` and also works on `/v1/*`;
-`CLIENT_TOKENS` guards `/v1/*` only, so a client token can never read or modify
-your provider keys. Both accept a comma-separated list, so you can rotate
-without downtime: add the new token, migrate callers, then remove the old one.
-
-### 5. Run the gateway
-
-```bash
-uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --reload
-```
-
----
-
-## Usage
-
-### Send a Chat Completion Request
-
-SwitchBoard exposes an OpenAI-compatible endpoint, so any standard OpenAI client works. Use one of
-your `CLIENT_TOKENS` as the API key. `setup.sh` prints it and keeps it in `.env`.
-
-```bash
-CLIENT_TOKEN="your-client-token"
-
-curl -X POST http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer $CLIENT_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "llama-3.1-8b-instant",
-    "messages": [
-      {"role": "system", "content": "You are a helpful assistant."},
-      {"role": "user", "content": "What is the capital of France?"}
-    ],
-    "temperature": 0.7,
-    "provider": "groq"
-  }'
-```
-
-**Response headers** include cache and routing metadata:
-
-| Header                  | Description                                         |
-| ----------------------- | --------------------------------------------------- |
-| `X-Cache`               | `HIT` if served from semantic cache, `MISS` otherwise |
-| `X-Semantic-Similarity` | Cosine similarity score of the closest cached prompt for the same model, provider and parameters |
-| `X-Provider`            | The provider that served the request                |
-| `X-Latency-Ms`          | Provider response time in milliseconds. Not sent on streams |
-
-The cache matches on meaning, not on exact text. Asking the same thing a different way
-still hits:
-
-```text
-"Say hi in five words."     → X-Cache: MISS   X-Provider: groq   X-Latency-Ms: 424.0
-"Say hi in five words."     → X-Cache: HIT    X-Semantic-Similarity: 1.0000
-"Greet me using five words."→ X-Cache: HIT    X-Semantic-Similarity: 0.9144
-```
-
-### Using the Python OpenAI Client
+**OpenAI SDK**, for chat completions, responses and embeddings:
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="http://localhost:8000/v1",
-    api_key="your-client-token",  # an entry of CLIENT_TOKENS, not a provider key
-)
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="your-client-token")
 
-response = client.chat.completions.create(
-    model="llama-3.1-8b-instant",
+answer = client.chat.completions.create(
+    model="smart",
     messages=[{"role": "user", "content": "Explain quantum computing in one sentence."}],
 )
-print(response.choices[0].message.content)
+print(answer.choices[0].message.content)
+
+print(client.responses.create(model="smart", input="Name three rivers.").output_text)
 ```
+
+**Anthropic SDK.** The base URL has no `/v1`:
+
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://localhost:8000", api_key="your-client-token")
+
+message = client.messages.create(
+    model="smart",
+    max_tokens=500,
+    messages=[{"role": "user", "content": "Explain quantum computing in one sentence."}],
+)
+print(message.content[0].text)
+```
+
+**Claude Code**
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8000
+export ANTHROPIC_AUTH_TOKEN=your-client-token
+export ANTHROPIC_MODEL=smart
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=smart   # its background tasks use this one
+claude
+```
+
+Requests that go to Anthropic are passed on unchanged, so thinking and prompt caching keep working.
+Other providers get a translation. Claude Code has completed a tool loop through the gateway, but
+only against a pretend provider so far.
+
+### Endpoints
+
+| Endpoint | Purpose |
+| -------- | ------- |
+| `POST /v1/chat/completions` | OpenAI chat completions, with streaming, tools and images |
+| `POST /v1/responses` | OpenAI Responses. Nothing is stored, so send the whole conversation each time |
+| `POST /v1/messages` | Anthropic Messages. Also accepts the token as `x-api-key` |
+| `POST /v1/messages/count_tokens` | Anthropic's own count for its models, an estimate for others |
+| `POST /v1/embeddings` | Needs a concrete model, not an alias. Not available for Anthropic |
+| `GET /v1/models`, `GET /v1/models/{id}` | Aliases and the models of every provider that has a key |
+
+Responses carry headers that say what happened:
+
+| Header | Meaning |
+| ------ | ------- |
+| `X-Cache` | `HIT`, `MISS`, or `BYPASS` if the cache was not asked |
+| `X-Cache-Type` | On a hit: `exact` or `semantic` |
+| `X-Semantic-Similarity` | How alike the closest cached question is, up to 1 |
+| `X-Provider` | The provider that answered. Not on cache hits |
+| `X-Latency-Ms` | How long the provider took. Not on streams or cache hits |
+| `X-Request-ID` | Finds the request in the dashboard. You can send your own |
+
+[docs/api-reference.md](docs/api-reference.md) has every route, field and error.
+
+---
+
+## How a request is handled
+
+```
+client ──► token ──► limits and budget ──► cache ──► router ──► provider
+                                             │         │  next key or next target on failure
+                                             ▼         ▼
+                                           answer ──► request log, cost, metrics
+```
+
+- **Failover.** A 429, a refused key (401), a 5xx or a lost connection moves on to the next key,
+  then to the alias's next target. A 400 or 422 goes straight back to the client. If every key is
+  rate limited, the client gets 429 with the shortest `Retry-After`. Once a streamed answer has
+  started, it cannot move.
+- **Circuit breaker.** After 5 failures in a row a provider is tried last for 30 seconds, as long
+  as the alias has another target.
+- **Cache.** Only finished text answers are stored, for one hour by default. Requests with tools or
+  images skip the cache, and so do `/v1/messages` requests that Anthropic may answer. A client can
+  skip it with `Cache-Control: no-cache` (do not read) or `no-store` (do not read or write).
+- **Limits.** Over a limit, the client gets 429 with `Retry-After`. Over its budget, it gets 429
+  with the code `insufficient_quota`.
+
+Details: [architecture](docs/architecture.md), [routing and keys](docs/routing-and-keys.md),
+[caching](docs/caching.md), [tokens and limits](docs/auth.md).
+
+The gateway is written in Python with FastAPI. It keeps its data in SQLite, with provider keys
+encrypted, and its cache in Redis 7. The dashboard is static HTML and JavaScript served by nginx.
+
+To see what the gateway adds to a request on your machine, run `python scripts/benchmark.py`.
 
 ---
 
 ## Admin API
 
-All admin endpoints are mounted under `/admin` and require an admin token.
+These routes need an admin token. Client tokens cannot use them.
 
-| Method   | Endpoint               | Description                                |
-| -------- | ---------------------- | ------------------------------------------ |
-| `POST`   | `/admin/keys`          | Add a new API key for a provider           |
-| `GET`    | `/admin/keys`          | List all keys (masked), filter by provider |
-| `DELETE` | `/admin/keys/{key_id}` | Delete a key by ID                         |
-| `PATCH`  | `/admin/keys/{key_id}` | Enable or disable a key                    |
-| `GET`    | `/admin/keys/usage`    | Per-key usage, last 24 hours and last minute |
-| `GET`    | `/admin/providers`     | List providers with their key counts       |
-| `POST`   | `/admin/providers`     | Add an OpenAI-compatible provider          |
-| `DELETE` | `/admin/providers/{name}` | Delete an added provider and its keys   |
-| `GET`    | `/admin/stats`         | Key totals and rate-limit status           |
+| Method   | Endpoint                  | Description |
+| -------- | ------------------------- | ----------- |
+| `POST`   | `/admin/keys`             | Add a provider key |
+| `GET`    | `/admin/keys`             | List provider keys, masked |
+| `PATCH`  | `/admin/keys/{key_id}`    | Enable or disable a key |
+| `DELETE` | `/admin/keys/{key_id}`    | Delete a key |
+| `GET`    | `/admin/keys/usage`       | Usage per key, last 24 hours and last minute |
+| `GET`    | `/admin/stats`            | Key totals and rate-limit status |
+| `GET`    | `/admin/providers`        | List providers with their key counts |
+| `POST`   | `/admin/providers`        | Add an OpenAI-compatible provider |
+| `DELETE` | `/admin/providers/{name}` | Delete an added provider and its keys |
+| `GET`    | `/admin/clients`          | List client tokens with limits and spend |
+| `POST`   | `/admin/clients`          | Create a client token. The only time it is shown |
+| `PATCH`  | `/admin/clients/{client_id}` | Change limits, or disable the token |
+| `DELETE` | `/admin/clients/{client_id}` | Revoke a token |
+| `GET`    | `/admin/routes`           | List model aliases |
+| `PUT`    | `/admin/routes/{alias}`   | Create or replace an alias |
+| `DELETE` | `/admin/routes/{alias}`   | Delete an alias |
+| `GET`    | `/admin/health`           | Circuit breaker state of each provider |
+| `GET`    | `/admin/cache`            | Cache status and number of answers |
+| `DELETE` | `/admin/cache`            | Empty the cache |
+| `GET`    | `/admin/analytics`        | Totals, time series, and top models, providers and clients |
+| `GET`    | `/admin/requests`         | The request log, newest first |
+| `GET`    | `/admin/prices`           | List prices per million tokens |
+| `PUT`    | `/admin/prices`           | Add or change a price |
+| `DELETE` | `/admin/prices`           | Delete a price |
+| `POST`   | `/admin/alerts/test`      | Send a test message to the alert webhook |
 
-Interactive docs are at `/docs`. The page itself loads without a credential, but the
-schema behind it does not — `/openapi.json` is admin-guarded, so Swagger prompts for an
-admin token in the browser and stores it in `localStorage`. That is deliberate: the
-schema enumerates every admin route.
-
-### Example: Add a new API key
-
-```bash
-# One entry of ADMIN_TOKENS, which is a comma-separated list.
-ADMIN_TOKEN="your-admin-token"
-
-curl -X POST http://localhost:8000/admin/keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"provider": "groq", "api_key": "gsk_...", "label": "personal-key"}'
-```
-
-### Add your own provider
-
-Any service with an OpenAI-compatible API works: OpenAI, Mistral, OpenRouter, or a local
-Ollama or vLLM server. Add it on the dashboard's Key Management tab, or with the API. No
-restart is needed.
-
-```bash
-curl -X POST http://localhost:8000/admin/providers \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'
-```
-
-Then add a key for it as above and send `"provider": "mistral"` in requests, or set
-`SWITCHBOARD_PROVIDER=mistral` to make it the default.
-
-- `base_url` is the one you would give an OpenAI client, without `/chat/completions`.
-- A server that needs no key still needs a placeholder one, such as `none`.
-- In Docker, `localhost` is the gateway's own container. Use `host.docker.internal` for a
-  server on the same machine (on Linux, first map it with `extra_hosts` in compose).
-- The URL cannot be edited, so that stored keys are never sent somewhere new. To change it,
-  delete the provider, which deletes its keys, and add it again.
+Interactive API docs are at `/docs`. The page asks for an admin token, because the schema behind it
+(`/openapi.json`) lists every admin route, and keeps it in the browser's `localStorage`.
 
 ---
 
-## Observability
+## Monitoring
 
-### Prometheus Metrics
+**Dashboard.** Overview, Requests, Clients, Routes, Provider keys, Prices and Playground.
 
-The gateway exposes metrics at `/metrics`, **behind an admin token** — metric labels carry
-key IDs and provider names, so the endpoint is not public. Prometheus authenticates its
-scrape from `prometheus/scrape_token`, which `setup.sh` writes and never commits.
+**Costs** are calculated from a price table that starts with list prices for some models. A model
+without a price has an unknown cost, never a cost of zero. Check the prices against your providers'
+and change them under Prices.
 
-Key counters and histograms:
+**Alerts.** Set `ALERT_WEBHOOK_URL` to a Slack-style incoming webhook. It gets a message when a
+provider refuses a key, has no usable key left, goes down or recovers, and when a client has used
+80% or 100% of its budget.
 
-| Metric                                  | Type      | Description                          |
-| --------------------------------------- | --------- | ------------------------------------ |
-| `switchboard_cache_hits_total`          | Counter   | Semantic cache hits                  |
-| `switchboard_cache_misses_total`        | Counter   | Semantic cache misses                |
-| `switchboard_provider_requests_total`   | Counter   | Requests per provider/key/status     |
-| `switchboard_provider_latency_seconds`  | Histogram | Provider response latency            |
-| `switchboard_key_switches_total`        | Counter   | Key rotation events                  |
-| `switchboard_tokens_processed_total`    | Counter   | Tokens per provider/key/direction     |
-| `switchboard_active_keys`              | Gauge     | Enabled keys per provider            |
+**Metrics.** `/metrics` needs an admin token. `setup.sh` gives Prometheus one, and Grafana starts
+with a dashboard for these:
 
-### Grafana
+| Metric                                    | Type      | Description |
+| ----------------------------------------- | --------- | ----------- |
+| `switchboard_requests_total`              | Counter   | Requests to `/v1` by endpoint, outcome and cache result |
+| `switchboard_cost_usd_total`              | Counter   | Estimated spend by provider and model |
+| `switchboard_time_to_first_token_seconds` | Histogram | Time until a streamed answer starts |
+| `switchboard_provider_requests_total`     | Counter   | Calls to providers by key and status |
+| `switchboard_provider_latency_seconds`    | Histogram | Provider response time |
+| `switchboard_tokens_processed_total`      | Counter   | Tokens by provider, key and direction |
+| `switchboard_key_switches_total`          | Counter   | Times a request moved on to another key |
+| `switchboard_fallbacks_total`             | Counter   | Times a request moved on to another target |
+| `switchboard_breaker_open`                | Gauge     | 1 while a provider's circuit breaker is open |
+| `switchboard_active_keys`                 | Gauge     | Enabled keys per provider |
+| `switchboard_cache_hits_total`            | Counter   | Answers from the cache |
+| `switchboard_cache_misses_total`          | Counter   | Cache lookups that found nothing |
 
-A pre-built dashboard is provisioned automatically when running via Docker Compose. Access it at [http://localhost:3001](http://localhost:3001) and log in as `admin` with `GRAFANA_ADMIN_PASSWORD` from `.env`.
-
----
-
-## Running Tests
-
-```bash
-# Run the full test suite
-pytest
-
-# Run a specific test file
-pytest tests/test_routing.py
-pytest tests/test_provider_routing.py
-
-# Run with verbose output
-pytest -v
-```
-
-Test modules:
-
-| File                        | Coverage Area                        |
-| --------------------------- | ------------------------------------ |
-| `tests/test_auth.py`        | Token parsing and the two scopes     |
-| `tests/test_admin_api.py`   | Admin CRUD endpoints                 |
-| `tests/test_key_manager.py` | Key encryption, rotation, rate limits|
-| `tests/test_routing.py`     | Router failover and key selection    |
-| `tests/test_semantic_cache.py` | Embedding-based cache logic       |
-| `tests/test_provider_routing.py` | Provider selection via request  |
-| `tests/test_custom_providers.py` | Adding, using and deleting custom providers |
-| `tests/test_usage_tracking.py` | Per-key usage buckets             |
-| `tests/test_chat_parameters.py` | Tools, content parts, parameter forwarding, Anthropic translation |
-| `tests/test_streaming.py`   | SSE streaming, mid-stream failures, client disconnects |
-| `tests/test_token_exhaustion.py` | The key-rotation load generator |
-| `tests/test_docs.py`        | That the docs match the code         |
+More in [docs/observability.md](docs/observability.md).
 
 ---
 
-## Project Structure
+## Settings
 
-```
-switchboard/
-├── gateway/
-│   ├── main.py              # FastAPI app, lifespan, /v1/chat/completions, /health
-│   ├── admin.py             # Admin API router (/admin/*)
-│   └── auth.py              # Bearer auth, two scopes (admin ⊃ client), fails closed
-├── core/
-│   ├── config.py            # Pydantic settings (env vars)
-│   ├── database.py          # SQLite async setup + usage buckets
-│   ├── key_manager.py       # Key CRUD, Fernet encryption, rate-limit tracking
-│   ├── metrics.py           # Prometheus metric definitions
-│   └── schemas.py           # Pydantic models (request/response)
-├── routing/
-│   └── router.py            # Key-availability-based routing + failover
-├── providers/
-│   ├── base.py                  # Abstract LLMProvider interface
-│   ├── openai_compat.py         # Shared adapter for OpenAI-compatible endpoints
-│   ├── groq_provider.py         # Groq (OpenAI-compatible endpoint)
-│   ├── google_provider.py       # Google Gemini (OpenAI-compatible endpoint)
-│   └── anthropic_provider.py    # Anthropic (translates to /v1/messages)
-├── cache/
-│   └── redis_client.py      # Semantic cache (Gemini embeddings + Redis)
-├── vis/
-│   ├── index.html            # Static admin dashboard (retro-industrial UI)
-│   ├── default.conf.template # nginx config, reverse-proxies to the gateway
-│   └── Dockerfile            # nginx:alpine dashboard container
-├── site/                    # Marketing site + docs (deployed to Vercel)
-├── scripts/
-│   ├── verify-hardening.sh   # Asserts deployment hardening on a running stack
-│   ├── token_exhaustion.py   # Load generator for observing key rotation
-│   └── README.md             # How and when to run both
-├── prometheus/
-│   └── prometheus.yml       # Scrape config (authenticates with an admin token)
-├── grafana/
-│   ├── dashboards/          # Pre-built Grafana dashboard JSON
-│   └── provisioning/        # Auto-provisioning for datasources & dashboards
-├── tests/                   # pytest suite; see CONTRIBUTING.md for the two tiers
-├── docs/                    # Reference docs: architecture, API, config, internals
-│   └── TODOS.md             # Known gaps, with enough context to pick one up
-├── .github/
-│   ├── workflows/ci.yml     # Tests on 3.11/3.12, docs drift check, docker build
-│   ├── ISSUE_TEMPLATE/      # Bug report + feature request forms
-│   └── dependabot.yml       # pip, github-actions, docker
-├── setup.sh                 # One-command install
-├── .env.example             # Every setting, with comments
-├── docker-compose.yml       # Full-stack orchestration
-├── Dockerfile               # Gateway container (digest-pinned base)
-├── requirements.txt         # Runtime dependencies, pinned
-├── requirements-dev.txt     # Runtime + test dependencies
-├── pytest.ini               # Marker registry; excludes the integration tier
-├── VERSION                  # Single source of truth for the release number
-└── CHANGELOG.md             # Keep a Changelog format
-```
+Settings are environment variables, or lines in `.env`. A value out of range stops the start, and
+an unknown name in `.env` causes a warning. [docs/configuration.md](docs/configuration.md) explains
+each one.
 
----
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `ENCRYPTION_KEY` | required | Encrypts the provider keys in the database |
+| `ADMIN_TOKENS` | required | Comma-separated. For `/admin/*`, `/metrics` and `/openapi.json`; also valid on `/v1/*` |
+| `CLIENT_TOKENS` | required | Comma-separated. For `/v1/*` only, without limits |
+| `REDIS_PASSWORD` | required by Compose | Password of the Redis container |
+| `GRAFANA_ADMIN_PASSWORD` | required by Compose | Password of Grafana's `admin` user |
+| `GROQ_API_KEY` | empty | Copied into the key store at startup if it has no Groq key |
+| `GOOGLE_API_KEY` | empty | Turns on semantic matching in the cache. Used for embeddings only |
+| `ANTHROPIC_API_KEY` | empty | Has no effect on requests. Add the key in the dashboard |
+| `SWITCHBOARD_PROVIDER` | `groq` | The provider for plain model names |
+| `CACHE_TTL_SECONDS` | `3600` | How long answers are kept. `0` turns the cache off |
+| `CACHE_SIMILARITY_THRESHOLD` | `0.9` | How alike two questions must be to share an answer, 0 to 1 |
+| `BREAKER_FAILURES` | `5` | Failures in a row that open a provider's circuit breaker |
+| `BREAKER_COOLDOWN_SECONDS` | `30` | How long it stays open |
+| `REQUEST_LOG_RETENTION_DAYS` | `90` | Days to keep the request log, at least 31 |
+| `ALERT_WEBHOOK_URL` | empty | Where alerts are posted. Empty turns them off |
+| `LOG_FORMAT` | `text` | `json` writes one JSON object per line |
+| `REDIS_URL` | `redis://localhost:6379/0` | Compose sets its own |
+| `SQLITE_DB_PATH` | `data/switchboard.db` | The database file. Compose sets its own |
+| `PORT` | `8000` | Only for `python -m gateway.main` |
+| `HOST` | `0.0.0.0` | Only for `python -m gateway.main` |
 
-## Environment Variables
+The ports that Compose publishes on your machine:
 
-| Variable          | Required | Default                    | Description                                      |
-| ----------------- | -------- | -------------------------- | ------------------------------------------------ |
-| `ENCRYPTION_KEY`  | Yes      | —                          | Fernet key for encrypting API keys at rest        |
-| `ADMIN_TOKENS`    | Yes      | —                          | Comma-separated. Guards `/admin/*`, `/metrics` and `/openapi.json`; also valid on `/v1/*` |
-| `CLIENT_TOKENS`   | Yes      | —                          | Comma-separated. Guards `/v1/*` only              |
-| `REDIS_PASSWORD`  | Compose only | —                      | Redis `requirepass`                               |
-| `GRAFANA_ADMIN_PASSWORD` | Compose only | —               | Password of the Grafana `admin` user              |
-| `GROQ_API_KEY`    | No       | `""`                       | Copied into the key store at startup if it has no Groq key |
-| `GOOGLE_API_KEY`  | No       | `""`                       | Turns on the semantic cache. Used for embeddings only |
-| `ANTHROPIC_API_KEY` | No     | `""`                       | Has no effect on requests; add the key via the Admin API |
-| `SWITCHBOARD_PROVIDER` | No  | `"groq"`                  | Default provider when request omits `provider`    |
-| `REDIS_URL`       | No       | `redis://localhost:6379/0` | Redis connection URL. Compose sets its own        |
-| `SQLITE_DB_PATH`  | No       | `data/switchboard.db`      | Path to the SQLite database file                  |
-| `PORT`            | No       | `8000`                     | Only for `python -m gateway.main`. Docker and the `uvicorn` command set the port themselves |
-| `HOST`            | No       | `0.0.0.0`                  | Same                                              |
-
-### Host port mappings
-
-These control the ports published on your machine by Docker Compose. `setup.sh` sets them
-automatically, remapping any that are already in use; set them yourself to pin a service.
-
-| Variable           | Default | Service    |
-| ------------------ | ------- | ---------- |
-| `GATEWAY_PORT`     | `8000`  | Gateway    |
-| `ADMIN_UI_PORT`    | `3000`  | Admin UI   |
-| `PROMETHEUS_PORT`  | `9090`  | Prometheus |
-| `GRAFANA_PORT`     | `3001`  | Grafana    |
+| Variable | Default | Service |
+| -------- | ------- | ------- |
+| `GATEWAY_PORT` | `8000` | Gateway |
+| `ADMIN_UI_PORT` | `3000` | Dashboard |
+| `PROMETHEUS_PORT` | `9090` | Prometheus |
+| `GRAFANA_PORT` | `3001` | Grafana |
 
 ---
 
 ## Data handling
 
-Worth knowing before you deploy this, because a self-hosted gateway implies your traffic
-stays with you and one feature is an exception.
-
-**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, the
-message text of every request that can use the cache is sent to Google's
-`gemini-embedding-001` endpoint to produce the embedding used for cache lookup. It happens
-regardless of which provider ultimately serves the completion — a request routed to Groq or
-Anthropic still has its prompt embedded by Google. Streams, and requests with tools or content
-parts such as images, skip the cache and are not sent.
-
-**Cached prompts and responses are stored in Redis** for a 1-hour TTL
-(`cache/redis_client.py`). The stored payload contains the embedding vector, the full
-response body, and the model, provider and parameters of the request. Redis is not published to the host by Docker Compose
-and is password-protected, but the data is at rest unencrypted inside it.
-
-**To turn all of this off, leave `GOOGLE_API_KEY` unset.** The gateway starts normally,
-serves every request, and reports `X-Cache: MISS` on all of them. Nothing is sent to
-Google and nothing is written to Redis. You lose the cache; you lose nothing else.
-
-Everything else stays local: provider keys are Fernet-encrypted in SQLite, and completion
-requests go only to the provider that serves them.
+- **Completions** go only to the provider that serves them.
+- **Google sees questions if `GOOGLE_API_KEY` is set**, whichever provider answers. The last
+  message of a request is sent to Google's `gemini-embedding-001` when the cache has no exact match.
+  Requests that skip the cache are not sent. Leave the setting empty to avoid this.
+- **Redis holds answers** for `CACHE_TTL_SECONDS`, unencrypted, even without a Google key. Questions
+  are stored as hashes and vectors, not as text. Compose does not publish Redis to the host and
+  protects it with a password. `CACHE_TTL_SECONDS=0` turns the cache off.
+- **The request log holds no prompts or answers.** It has the client, model, token counts, cost,
+  timing and error message, with anything that looks like a key removed.
+- **Provider keys** are encrypted in SQLite with `ENCRYPTION_KEY`. Client tokens are stored as hashes.
+- **Alerts**, if turned on, send client and provider names to your webhook.
 
 ---
 
 ## Limitations
 
-Things SwitchBoard does not currently do. These are known and tracked in
-[TODOS.md](docs/TODOS.md), not undiscovered.
+The larger ones are tracked in [docs/TODOS.md](docs/TODOS.md).
 
-- **No per-caller rate limiting.** Authentication answers "may you call this?" but not
-  "how much?". A valid client token can consume your entire provider quota.
-- **The semantic cache lookup scans the full Redis keyspace** on every request
-  (`KEYS` plus one `GET` per entry, then cosine similarity in Python). This is an MVP
-  implementation and its cost grows with the cache size.
-- **A stream cannot switch keys once it has started.** Failover happens only before the
-  first chunk. If the provider fails after that, the stream ends with an `error` event and
-  no `[DONE]`, and the client has to retry. Streams are never served from the cache.
-- **OpenAI compatibility depends on the provider.** Anthropic aside, providers receive your request
-  as you sent it, so they accept or reject parameters themselves. Anthropic requests are
-  translated, and a parameter with no equivalent (such as `seed`) returns HTTP 400 rather
-  than being ignored. Claude's thinking is not returned, so it cannot be sent back between
-  tool calls. See [docs/providers.md](docs/providers.md). Only `/v1/chat/completions` exists.
-- **The gateway container runs as root.**
-- **SQLite means one writer.** Fine for a single gateway instance; it is not a
-  horizontally-scalable configuration store.
+- **One process.** SQLite has one writer. Rate limits and circuit breakers are kept in memory: they
+  start from zero after a restart, and two gateways would not share them.
+- **Budgets are not exact.** Running requests hold back an estimate of at most 1000 reply tokens, so
+  long replies can go over a budget. Prices with several tiers are simplified to one.
+- **A stream cannot switch providers once it has started.** If the provider fails then, the stream
+  ends with an `error` event and the client has to retry.
+- **Translation loses what has no counterpart.** For Claude behind the OpenAI formats, a parameter
+  such as `seed` is refused with 400 and thinking is not returned. For other providers behind
+  `/v1/messages`, thinking is dropped and Anthropic's own server tools are refused. `/v1/responses`
+  has no stored conversations and no hosted tools.
+- **Tested against simulated providers.** The automated tests do not call real ones, because that
+  needs paid keys.
+- **The similarity threshold is a starting point.** The default of 0.9 has not been checked again
+  since the way questions are compared changed. Raise it, or leave `GOOGLE_API_KEY` empty, if a
+  wrong match would do harm.
+
+---
+
+## Development
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests need no keys. The few that need `redis-server` are skipped if it is not installed. To run
+the gateway without Docker:
+
+```bash
+export ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+export ADMIN_TOKENS="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export CLIENT_TOKENS="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+echo "admin: $ADMIN_TOKENS"
+uvicorn gateway.main:app --port 8000 --reload
+```
+
+Keep the same `ENCRYPTION_KEY`, or stored provider keys can no longer be read. Redis is optional
+here: the gateway serves requests without it, but does not cache.
+
+| Test file | What it covers |
+| --------- | -------------- |
+| `tests/test_abuse.py` | What a hostile or careless caller must not be able to do |
+| `tests/test_admin_api.py` | Admin API for keys and providers |
+| `tests/test_alerts.py` | Webhook alerts |
+| `tests/test_analytics.py` | Request log, prices and reports |
+| `tests/test_auth.py` | Tokens and the two scopes |
+| `tests/test_cache.py` | The cache over HTTP and with a real Redis |
+| `tests/test_chat_parameters.py` | Tools, content parts, parameters, Anthropic translation |
+| `tests/test_clients.py` | Client tokens and their limits |
+| `tests/test_config.py` | Validation of settings |
+| `tests/test_custom_providers.py` | Adding, using and deleting providers |
+| `tests/test_dashboard.py` | Simple mistakes in the dashboard's files |
+| `tests/test_docs.py` | That the docs match the code |
+| `tests/test_key_manager.py` | Key encryption, order and quotas |
+| `tests/test_messages.py` | `/v1/messages` translated for other providers |
+| `tests/test_models.py` | Model list and embeddings |
+| `tests/test_native_messages.py` | `/v1/messages` passed through to Anthropic |
+| `tests/test_ops.py` | Startup, readiness, logs, container entrypoint |
+| `tests/test_provider_routing.py` | Choosing the provider of a request |
+| `tests/test_responses.py` | `/v1/responses` |
+| `tests/test_routes.py` | Aliases, fallback and circuit breakers |
+| `tests/test_routing.py` | Failover between keys |
+| `tests/test_semantic_cache.py` | What the cache may and may not match |
+| `tests/test_streaming.py` | Streams, failures part-way, disconnects |
+| `tests/test_token_exhaustion.py` | The key-rotation load generator |
+| `tests/test_usage_tracking.py` | Usage per key |
+
+## Project Structure
+
+```
+switchboard/
+├── gateway/                     # The HTTP API
+│   ├── main.py                  # App, startup, /health, /ready, /metrics
+│   ├── completions.py           # The path of every chat request, /v1/chat/completions
+│   ├── responses.py             # /v1/responses
+│   ├── messages.py              # /v1/messages and count_tokens
+│   ├── models.py                # /v1/models and /v1/embeddings
+│   ├── auth.py                  # Admin and client tokens
+│   ├── limits.py                # Rate limits, budgets, allowed models
+│   ├── errors.py                # Errors in OpenAI's shape
+│   ├── admin.py                 # Admin API: keys and providers
+│   ├── admin_clients.py         # Admin API: client tokens
+│   ├── admin_routing.py         # Admin API: aliases and provider health
+│   ├── admin_cache.py           # Admin API: cache
+│   └── admin_analytics.py       # Admin API: reports, request log, prices
+├── core/                        # Storage and shared parts
+│   ├── config.py                # Settings
+│   ├── database.py              # SQLite schema and connection
+│   ├── key_manager.py           # Provider keys: encryption, quotas, order
+│   ├── client_keys.py           # Client tokens
+│   ├── routes.py                # Model aliases
+│   ├── request_log.py           # One row per request, redaction
+│   ├── pricing.py               # Prices and costs
+│   ├── alerts.py                # Webhook alerts
+│   ├── metrics.py               # Prometheus metrics
+│   ├── http.py                  # Shared HTTP client
+│   ├── log_format.py            # Text or JSON logs
+│   └── schemas.py               # Request and response models
+├── routing/
+│   ├── router.py                # Chooses keys and targets, fails over
+│   └── breaker.py               # Circuit breakers
+├── providers/                   # One adapter per kind of provider API
+│   ├── base.py
+│   ├── openai_compat.py         # Any OpenAI-compatible service
+│   ├── groq_provider.py
+│   ├── google_provider.py
+│   └── anthropic_provider.py    # Translated and native requests
+├── cache/
+│   └── redis_client.py          # Response cache
+├── vis/                         # Dashboard: static files and nginx
+├── site/                        # Project website
+├── scripts/                     # Demo, mock provider, benchmark, checks
+├── prometheus/                  # Scrape configuration
+├── grafana/                     # Dashboard and its provisioning
+├── tests/
+├── docs/                        # Reference documentation
+├── setup.sh                     # One-command install
+├── docker-compose.yml
+├── docker-entrypoint.sh         # Drops root before the server starts
+├── Dockerfile
+├── .env.example                 # Every setting, with comments
+├── requirements.txt             # Runtime dependencies
+├── requirements-dev.txt         # Runtime and test dependencies
+├── VERSION                      # The release number
+└── CHANGELOG.md
+```
 
 ---
 
 ## Contributing
 
-Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) gets you from `git clone`
-to a passing test run in about five minutes, with no API keys and no Redis required.
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the setup, the tests and what a pull request needs.
 
 - [Report a bug or request a feature](https://github.com/sankalp-happy/switchboard/issues/new/choose)
 - [Report a security vulnerability privately](SECURITY.md)
+- [Known gaps to work on](docs/TODOS.md)
 - [Code of Conduct](CODE_OF_CONDUCT.md)
-- [TODOS.md](docs/TODOS.md) lists known gaps with enough context to pick one up cold
-
----
 
 ## License
 
-[MIT](LICENSE) © 2026 Sankalp Shankar and the SwitchBoard contributors.
+[MIT](LICENSE) © 2026 Sankalp Shankar and the SwitchBoard contributors. Contributions are accepted
+under the same license; see [CONTRIBUTING.md](CONTRIBUTING.md#licensing-of-contributions).
 
-Contributions are accepted under the same license — see
-[CONTRIBUTING.md](CONTRIBUTING.md#licensing-of-contributions).
-
-Grafana, which the Compose stack pulls as a container image, is licensed AGPLv3 by
-Grafana Labs. It is run as a separate service and is neither linked nor vendored, so it
-does not affect the license of this project.
+Grafana, which Compose runs as a separate container, is licensed AGPLv3 by Grafana Labs. It is
+neither linked nor vendored, so it does not affect the license of this project.

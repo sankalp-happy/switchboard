@@ -1,52 +1,50 @@
 # SwitchBoard reference documentation
 
-These pages are the **reference** half of the project's documentation. They describe how
-SwitchBoard actually behaves, module by module, with citations into the source so you can
-check any claim against the code.
+These pages describe how SwitchBoard behaves, part by part, and name the source files so that you
+can check them against the code.
 
-For installation, quickstart, and everyday usage, start with the [root README](../README.md).
-For the contributor workflow, see [CONTRIBUTING.md](../CONTRIBUTING.md).
+To install it and connect a client, start with the [root README](../README.md). To change the code,
+read [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Orientation
 
-A completion request passes through five layers, in this order:
+Every chat request takes the same path, whichever API format it arrives in:
 
 ```
-POST /v1/chat/completions
+POST /v1/chat/completions   POST /v1/responses   POST /v1/messages
    │
-   ├─ 1. auth          gateway/auth.py      require_client  → 401 / 403
-   ├─ 2. validation    gateway/main.py      parse body      → 422
-   ├─ 3. cache         cache/redis_client.py  embed + cosine scan → HIT, return
-   ├─ 4. router        routing/router.py    pick key, failover on 429/401/5xx
-   └─ 5. provider      providers/*.py       HTTP call to the vendor
+   ├─ 1. auth        gateway/auth.py          who is calling              → 401 / 403
+   ├─ 2. prepare     routing/router.py        which provider and model    → 400
+   ├─ 3. limits      gateway/limits.py        may this caller do it now   → 403 / 429
+   ├─ 4. cache       cache/redis_client.py    answered before?            → HIT, return
+   ├─ 5. router      routing/router.py        choose key and target, fail over
+   ├─ 6. provider    providers/*.py           HTTP call to the vendor
+   └─ 7. log         core/request_log.py      tokens, cost, timing
 ```
 
-Everything else — the admin API, the metrics, the SQLite schema — exists to support
-step 4: knowing which keys you have, how much quota each has left, and what happened.
+`complete()` in `gateway/completions.py` runs steps 2 to 7. The other endpoints only translate their
+format to and from it.
 
 ## Pages
 
 | Page | What it covers |
 |---|---|
-| [architecture.md](architecture.md) | Component map, the request flow and the startup flow, background tasks |
-| [api-reference.md](api-reference.md) | Every HTTP route, request/response shapes, response headers |
-| [configuration.md](configuration.md) | Every environment variable and hardcoded constant |
-| [auth.md](auth.md) | The two token scopes, fail-closed startup, rotation |
-| [routing-and-keys.md](routing-and-keys.md) | Key selection, the failover state machine, rate-limit accounting |
-| [caching.md](caching.md) | The semantic cache algorithm, its constants, and its limits |
-| [providers.md](providers.md) | The provider interface, each adapter, and how to add one |
-| [data-model.md](data-model.md) | SQLite schema, Redis payload shape, usage buckets |
-| [observability.md](observability.md) | Metrics, Grafana, logging, and what is missing |
-| [deployment.md](deployment.md) | Compose topology, hardening decisions, image invariants |
-| [development.md](development.md) | Test suite map, test tiers, CI jobs, dependency policy |
-| [TODOS.md](TODOS.md) | Known gaps, prioritised, with the context to pick one up cold |
+| [architecture.md](architecture.md) | The components, the path of a request, startup, background tasks |
+| [api-reference.md](api-reference.md) | Every HTTP route, with requests, responses, headers and errors |
+| [configuration.md](configuration.md) | Every environment variable and important constant |
+| [auth.md](auth.md) | Admin and client tokens, limits, budgets, rotation |
+| [routing-and-keys.md](routing-and-keys.md) | Aliases, key order, failover, circuit breakers, quotas |
+| [caching.md](caching.md) | Exact and semantic matching, what is stored, limits |
+| [providers.md](providers.md) | The adapters, translation, and how to add a provider |
+| [data-model.md](data-model.md) | The SQLite tables and what is in Redis |
+| [observability.md](observability.md) | Request log, costs, metrics, Grafana, logs, alerts |
+| [deployment.md](deployment.md) | The Compose stack, hardening, the image |
+| [development.md](development.md) | Tests, CI jobs, dependency policy |
+| [TODOS.md](TODOS.md) | Known gaps, with the context to work on one |
 
-## Conventions used here
+## Conventions
 
-- Code is cited by file and symbol name, never by line number, because line numbers go
-  stale with every edit.
-- `tests/test_docs.py` fails when a route, environment variable, metric or test file is
-  missing from the pages that list them. It cannot check prose, so update that by hand.
-- Constants are quoted with their value and the file that defines them.
-- Known limitations link to the matching entry in [TODOS.md](TODOS.md) rather than
-  re-arguing the tradeoff here.
+- Code is cited by file and symbol, never by line number, because line numbers go stale.
+- `tests/test_docs.py` fails when a route, setting, metric or test file is missing from the pages
+  that list them, or a link is broken. It cannot check prose, so update that by hand.
+- Constants are given with their value and the file that defines them.
