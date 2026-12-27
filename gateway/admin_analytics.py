@@ -72,6 +72,7 @@ async def analytics(db: Reader, hours: Annotated[int, Query(ge=1, le=2160)] = 24
                SUM(status = 'rejected') AS rejected,
                SUM(cache = 'HIT') AS cache_hits,
                SUM(prompt_tokens) AS prompt_tokens,
+               SUM(cached_tokens) AS cached_tokens,
                SUM(completion_tokens) AS completion_tokens,
                TOTAL(cost_usd) AS cost_usd,
                TOTAL(saved_usd) AS saved_usd,
@@ -176,6 +177,9 @@ class PriceBody(BaseModel):
     ]
     input_per_mtok: PerMillionTokens
     output_per_mtok: PerMillionTokens
+    # For the provider's own prompt cache. Null: those tokens cost the same as other input.
+    cached_input_per_mtok: PerMillionTokens | None = None
+    cache_write_per_mtok: PerMillionTokens | None = None
 
 
 @router.get("/prices")

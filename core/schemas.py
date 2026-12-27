@@ -75,6 +75,8 @@ class RouteTrace(BaseModel):
     provider_model: Optional[str] = None
     key_id: Optional[int] = None
     attempts: int = 0  # upstream calls made, across keys and providers
+    # In OpenAI's shape. `prompt_tokens` includes what `prompt_tokens_details` breaks out:
+    # `cached_tokens` read from the provider's prompt cache, `cache_write_tokens` put there.
     usage: Dict[str, Any] = {}
 
 
@@ -94,7 +96,9 @@ class RequestRecord(BaseModel):
     http_status: int
     stream: bool
     cache: str
-    prompt_tokens: int = 0
+    prompt_tokens: int = 0  # including the next two
+    cached_tokens: int = 0
+    cache_write_tokens: int = 0
     completion_tokens: int = 0
     latency_ms: float
     ttft_ms: Optional[float] = None

@@ -3,18 +3,21 @@ Anthropic-compatible POST /v1/messages, served by any provider.
 
     Messages request ─► ChatCompletionRequest ─► complete() ─► Messages response / events
 
-ponytail: a request for provider 'anthropic' is translated to the OpenAI shape and back,
-which loses thinking, cache_control, top_k and strict tools. If Claude behind this endpoint
-matters, pass the body through to api.anthropic.com untouched instead of translating it.
+Anthropic itself gets the caller's own body, and its answer goes back as it is: translating
+would lose thinking blocks, cache_control, server tools and whatever comes next. `_call` makes
+that choice for each target the router tries, so an alias can mix Anthropic with others.
 """
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
+from functools import partial
+from typing import Any, AsyncIterator, Callable, Dict, List, Literal, Optional, Union
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -22,9 +25,13 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.schemas import ChatCompletionRequest
+from gateway import limits
 from gateway.auth import Caller, require_client
 from gateway.completions import ChunkStream, EventStreamResponse, complete
+from gateway.completions import router as provider_router
 from gateway.errors import GatewayError
+from providers.anthropic_provider import NativeAnthropicProvider
+from providers.base import ProviderStreamError, UnsupportedParameterError
 
 logger = logging.getLogger("switchboard.messages")
 
@@ -44,13 +51,31 @@ ERROR_TYPES = {
 }
 
 
-def _error_response(status: int, message: str, headers: Any = None) -> JSONResponse:
+def _native_error(e: Optional[BaseException]) -> Optional[dict]:
+    """The `error` object Anthropic sent, if that is what `e` is about."""
+    body = None
+    if isinstance(e, ProviderStreamError):
+        body = e.event
+    # A 401 is about the gateway's key, but the caller would think of its own token.
+    elif isinstance(e, httpx.HTTPStatusError) and e.response.status_code != 401:
+        try:
+            body = e.response.json()
+        except ValueError:
+            pass
+    error = body.get("error") if isinstance(body, dict) and body.get("type") == "error" else None
+    return error if isinstance(error, dict) and error.get("type") else None
+
+
+def _error_response(
+    status: int, message: str, headers: Any = None, native: Optional[dict] = None
+) -> JSONResponse:
     headers = dict(headers or {})
     request_id = headers.setdefault("X-Request-ID", uuid.uuid4().hex)
     headers["request-id"] = request_id  # where the Anthropic SDKs look
     kind = ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
+    error = native or {"type": kind, "message": message}
     return JSONResponse(
-        {"type": "error", "error": {"type": kind, "message": message}, "request_id": request_id},
+        {"type": "error", "error": error, "request_id": request_id},
         status, headers=headers,
     )
 
@@ -65,7 +90,10 @@ class AnthropicRoute(APIRoute):
             try:
                 return await handler(request)
             except GatewayError as e:
-                return _error_response(e.status, e.error["message"], e.headers)
+                cause = e.__cause__
+                # If every key failed, the router's summary has the last failure as its cause.
+                native = _native_error(cause) or _native_error(cause and cause.__cause__)
+                return _error_response(e.status, e.error["message"], e.headers, native)
             except HTTPException as e:
                 return _error_response(e.status_code, str(e.detail), e.headers)
             except RequestValidationError as e:
@@ -88,9 +116,10 @@ class Message(BaseModel):
 
 class CountTokensRequest(BaseModel):
     """
-    Fields not declared here (thinking, top_k, cache_control, context_management, the effort
-    in output_config...) tune the answer and have no counterpart every provider accepts, so
-    they are ignored. The ones in NOT_IGNORABLE would change what is being asked for.
+    Anthropic gets every field, declared here or not. For other providers, the ones that are
+    not (thinking, top_k, cache_control, context_management, the effort in output_config...)
+    tune the answer and have no counterpart they all accept, so they are ignored. The ones in
+    NOT_IGNORABLE would change what is being asked for.
     """
     model_config = ConfigDict(extra="allow")
 
@@ -108,7 +137,7 @@ class CountTokensRequest(BaseModel):
 
 
 class MessagesRequest(CountTokensRequest):
-    max_tokens: int = Field(ge=1)
+    max_tokens: int = Field(ge=0)  # 0 fills Anthropic's prompt cache without an answer
     stream: bool = False
 
 
@@ -116,14 +145,15 @@ NOT_IGNORABLE = ("mcp_servers", "container", "thread", "inference_geo")
 TOOL_CHOICES = {"auto": "auto", "any": "required", "none": "none"}
 
 
-def _invalid(message: str) -> GatewayError:
-    return GatewayError(400, message, "invalid_request_error")
+def _unsupported(message: str) -> UnsupportedParameterError:
+    """For what cannot be translated. Another target, Anthropic itself, may still take it."""
+    return UnsupportedParameterError(message, "messages")
 
 
 def _need(block: dict, key: str, kind: type = str) -> Any:
     value = block.get(key)
     if not isinstance(value, kind):
-        raise _invalid(f"A '{block.get('type')}' block needs a valid '{key}'.")
+        raise _unsupported(f"A '{block.get('type')}' block needs a valid '{key}'.")
     return value
 
 
@@ -139,16 +169,16 @@ def _part(block: dict) -> dict:
         elif source.get("type") == "url":
             url = _need(source, "url")
         else:
-            raise _invalid(f"Image source type '{source.get('type')}' is not supported.")
+            raise _unsupported(f"Image source type '{source.get('type')}' is not supported.")
         return {"type": "image_url", "image_url": {"url": url}}
-    raise _invalid(f"Content block type '{kind}' is not supported by this gateway.")
+    raise _unsupported(f"Content block type '{kind}' is not supported by this gateway.")
 
 
 def _parts(content: Any) -> List[dict]:
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content else []
     if not isinstance(content, list) or not all(isinstance(b, dict) for b in content):
-        raise _invalid("Content must be a string or a list of blocks.")
+        raise _unsupported("Content must be a string or a list of blocks.")
     return [_part(block) for block in content]
 
 
@@ -169,7 +199,9 @@ def _pack_id(call: dict) -> str:
     if not call.get("extra_content"):
         return call_id
     extra = base64.urlsafe_b64encode(json.dumps(call["extra_content"]).encode()).decode()
-    return f"{call_id}{EXTRA_MARK}{extra}"
+    # Without the padding, because Anthropic allows no "=" in an id, and an alias may send it
+    # the rest of a conversation that another provider began.
+    return f"{call_id}{EXTRA_MARK}{extra.rstrip('=')}"
 
 
 def _unpack_id(packed: str) -> dict:
@@ -177,7 +209,7 @@ def _unpack_id(packed: str) -> dict:
     if not extra:
         return {"id": packed}
     try:
-        return {"id": call_id, "extra_content": json.loads(base64.urlsafe_b64decode(extra))}
+        return {"id": call_id, "extra_content": json.loads(base64.urlsafe_b64decode(extra + "=="))}
     except ValueError:
         return {"id": packed}
 
@@ -223,7 +255,7 @@ def _assistant_messages(content: List[dict]) -> List[dict]:
         elif kind == "text":
             text.append(_need(block, "text"))
         else:
-            raise _invalid(f"Content block type '{kind}' is not supported in assistant messages.")
+            raise _unsupported(f"Content block type '{kind}' is not supported in assistant messages.")
     if not text and not calls:
         return []
     message = {"role": "assistant", "content": "".join(text) or None}
@@ -232,22 +264,25 @@ def _assistant_messages(content: List[dict]) -> List[dict]:
 
 def _tool(tool: dict) -> dict:
     if tool.get("type") not in (None, "custom"):
-        raise _invalid(
+        raise _unsupported(
             f"Tool type '{tool['type']}' exists only in Anthropic's own API. "
             "This gateway supports tools you define with an input_schema."
         )
     if not isinstance(tool.get("name"), str) or not isinstance(tool.get("input_schema"), dict):
-        raise _invalid("A tool needs a 'name' and an 'input_schema'.")
+        raise _unsupported("A tool needs a 'name' and an 'input_schema'.")
     function = {"name": tool["name"], "parameters": tool["input_schema"]}
     if tool.get("description"):
         function["description"] = tool["description"]
     return {"type": "function", "function": function}
 
 
-def _chat_request(body: CountTokensRequest) -> ChatCompletionRequest:
+def _chat_request(body: MessagesRequest) -> ChatCompletionRequest:
+    """Raises UnsupportedParameterError if an OpenAI-shaped provider could not take it."""
+    if body.max_tokens < 1:
+        raise _unsupported("max_tokens: must be at least 1.")
     for name in NOT_IGNORABLE:
         if body.model_extra.get(name):
-            raise _invalid(f"{name}: not supported by this gateway.")
+            raise _unsupported(f"{name}: not supported by this gateway.")
 
     messages: List[dict] = []
     if system := _content(_parts(body.system or "")):
@@ -265,7 +300,7 @@ def _chat_request(body: CountTokensRequest) -> ChatCompletionRequest:
     # ponytail: OpenAI's own newest models want max_completion_tokens. max_tokens is what
     # nearly every other compatible server knows; choose per provider if that matters.
     params: dict = {
-        "max_tokens": getattr(body, "max_tokens", None),
+        "max_tokens": body.max_tokens,
         "temperature": body.temperature,
         "top_p": body.top_p,
         "stop": body.stop_sequences or None,
@@ -283,7 +318,7 @@ def _chat_request(body: CountTokensRequest) -> ChatCompletionRequest:
             params["tool_choice"] = {
                 "type": "function", "function": {"name": _need(choice, "name")}}
         elif kind not in TOOL_CHOICES:
-            raise _invalid(f"tool_choice: unknown type '{kind}'.")
+            raise _unsupported(f"tool_choice: unknown type '{kind}'.")
         elif body.tools or kind == "any":  # OpenAI rejects the others without tools
             params["tool_choice"] = TOOL_CHOICES[kind]
         if body.tools and choice.get("disable_parallel_tool_use"):
@@ -291,10 +326,10 @@ def _chat_request(body: CountTokensRequest) -> ChatCompletionRequest:
     # Unlike the effort next to it, a schema is a promise about the answer's shape.
     if output_format := (body.output_config or {}).get("format"):
         if not isinstance(output_format, dict) or output_format.get("type") != "json_schema":
-            raise _invalid("output_config.format: only type 'json_schema' is supported.")
+            raise _unsupported("output_config.format: only type 'json_schema' is supported.")
         params["response_format"] = {"type": "json_schema", "json_schema": {
             "name": "output", "strict": True, "schema": _need(output_format, "schema", dict)}}
-    if getattr(body, "stream", False):
+    if body.stream:
         params |= {"stream": True, "stream_options": {"include_usage": True}}
     return ChatCompletionRequest(
         model=body.model, messages=messages,
@@ -323,11 +358,13 @@ def _stop_reason(finish_reason: Optional[str], has_tools: bool) -> str:
 
 def _usage(usage: dict) -> dict:
     # OpenAI's prompt_tokens includes cached input; Anthropic's input_tokens does not.
-    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    details = usage.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens") or 0
+    written = details.get("cache_write_tokens") or 0
     return {
-        "input_tokens": max((usage.get("prompt_tokens") or 0) - cached, 0),
+        "input_tokens": max((usage.get("prompt_tokens") or 0) - cached - written, 0),
         "output_tokens": usage.get("completion_tokens") or 0,
-        "cache_creation_input_tokens": 0,
+        "cache_creation_input_tokens": written,
         "cache_read_input_tokens": cached,
     }
 
@@ -372,7 +409,7 @@ def _response_body(response) -> dict:
 
 # ---- Stream ---------------------------------------------------------------
 
-def _event(kind: str, **data) -> str:
+def _event(kind: str, /, **data) -> str:
     return f"event: {kind}\ndata: {json.dumps({'type': kind, **data})}\n\n"
 
 
@@ -488,22 +525,79 @@ async def _events(chunks: ChunkStream, model: str, request_id: str) -> AsyncIter
                      delta={"stop_reason": stop_reason, "stop_sequence": None})
         yield _event("message_stop")
     except Exception as e:
-        logger.error("Provider stream failed after it started: %r", e)
-        message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
-        yield _event("error", error={"type": "api_error", "message": message},
-                     request_id=request_id)
+        yield _failure(e, request_id)
+
+
+def _failure(e: Exception, request_id: str) -> str:
+    logger.error("Provider stream failed after it started: %r", e)
+    message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
+    error = _native_error(e) or {"type": "api_error", "message": message}
+    return _event("error", error=error, request_id=request_id)
+
+
+async def _native_events(chunks: ChunkStream, request_id: str) -> AsyncIterator[str]:
+    """Anthropic's own events. If they stop before message_stop, an `error` event follows."""
+    try:
+        async for chunk in chunks:
+            event = dict(chunk["native"])
+            yield _event(event.pop("type"), **event)
+    except Exception as e:
+        yield _failure(e, request_id)
 
 
 # ---- Endpoints ------------------------------------------------------------
+
+async def _native_request(http_request: Request) -> tuple[dict, dict]:
+    """The body and headers to send to Anthropic. The router sets the model."""
+    body = {k: v for k, v in (await http_request.json()).items() if k != "provider"}
+    # Only these: the others hold the caller's credentials, or describe its own connection.
+    headers = {
+        name: ",".join(values) for name in ("anthropic-version", "anthropic-beta")
+        if (values := http_request.headers.getlist(name))
+    }
+    return body, headers
+
+
+def _call(
+    body: dict, headers: dict, unsupported: Optional[UnsupportedParameterError]
+) -> Callable[..., AsyncIterator[Any]]:
+    """One attempt of the router's failover loop: native for Anthropic, translated for others."""
+    def call(provider, provider_name, key_id, request, trace):
+        if provider_name == "anthropic":
+            provider = NativeAnthropicProvider(provider.api_key, body, headers)
+            # Its events include usage already; the router must not add a chunk for it.
+            request = request.model_copy(update={"stream_options": None})
+        elif unsupported:
+            raise unsupported
+        run = provider_router.stream if request.stream else provider_router.generate
+        return run(provider, provider_name, key_id, request, trace)
+    return call
+
 
 @router.post("/v1/messages")
 async def create_message(
     body: MessagesRequest, http_request: Request, caller: Caller = Depends(require_client)
 ) -> Response:
-    result = await complete(_chat_request(body), caller, http_request, "/v1/messages")
+    try:
+        request, unsupported = _chat_request(body), None
+    except UnsupportedParameterError as e:
+        # Which target will be tried is not known yet, and Anthropic could take it. This is
+        # enough for the router and the limits, and without messages it is never cached.
+        unsupported = e
+        request = ChatCompletionRequest(
+            model=body.model, provider=body.provider, stream=body.stream, messages=[])
+    call = _call(*await _native_request(http_request), unsupported)
+    result = await complete(request, caller, http_request, "/v1/messages", call)
+
     request_id = result.headers["request-id"] = result.headers["X-Request-ID"]
+    native = result.headers.get("X-Provider") == "anthropic"
     if result.stream:
-        return EventStreamResponse(_events(result.stream, body.model, request_id), result)
+        events = (_native_events(result.stream, request_id) if native
+                  else _events(result.stream, body.model, request_id))
+        return EventStreamResponse(events, result)
+    if native:
+        return Response(result.response.native, headers=result.headers,
+                        media_type="application/json")
     try:
         return JSONResponse(_response_body(result.response), headers=result.headers)
     except GatewayError as e:
@@ -511,20 +605,47 @@ async def create_message(
         raise
 
 
-IMAGE_CHARS = 6000  # about 1,500 tokens, a typical image
+COUNT_TIMEOUT = 10.0
+MEDIA_CHARS = 6000  # about 1,500 tokens, a typical image
+
+
+def _chars(value: Any) -> int:
+    """Roughly how much text the model reads in a part of a Messages request."""
+    if isinstance(value, dict):
+        kind = value.get("type")
+        if kind in ("base64", "url", "file"):  # the source of an image or a document
+            return MEDIA_CHARS
+        if kind in ("thinking", "redacted_thinking"):  # mostly its signature
+            return 0
+        return sum(len(key) + _chars(item) for key, item in value.items())
+    if isinstance(value, list):
+        return sum(map(_chars, value))
+    return len(str(value))
+
+
+async def _count(provider, provider_name, key_id, request, trace, *, body, headers):
+    native = NativeAnthropicProvider(provider.api_key, body, headers)
+    yield await native.count_tokens(request.model)
 
 
 @router.post("/v1/messages/count_tokens")
 async def count_tokens(
-    body: CountTokensRequest, caller: Caller = Depends(require_client)
+    body: CountTokensRequest, http_request: Request, caller: Caller = Depends(require_client)
 ) -> dict:
-    # ponytail: an estimate, about 4 characters per token, too low for code and non-Latin
-    # text. Ask the target provider's own counter if anyone needs a real number.
-    request = _chat_request(body)
-    chars = len(json.dumps(request.tools)) if request.tools else 0
-    for message in request.messages:
-        parts = message.content if isinstance(message.content, list) else [
-            {"type": "text", "text": message.content or ""}]
-        chars += sum(len(p["text"]) if p["type"] == "text" else IMAGE_CHARS for p in parts)
-        chars += sum(len(json.dumps(call["function"])) for call in message.tool_calls or [])
+    """Anthropic's own count for its models, an estimate for all others."""
+    target = ChatCompletionRequest(model=body.model, provider=body.provider, messages=[])
+    try:
+        await provider_router.prepare(target)
+        if target.provider == "anthropic" and limits.model_allowed(
+                caller, target.provider, target.model):
+            native, headers = await _native_request(http_request)
+            return await asyncio.wait_for(
+                provider_router.route_request(
+                    target, call=partial(_count, body=native, headers=headers)),
+                COUNT_TIMEOUT)
+    except Exception as e:
+        logger.warning("Estimating tokens, because the provider did not count them: %r", e)
+    # ponytail: about 4 characters per token, too low for code and non-Latin text. Ask the
+    # other providers' counters too if anyone needs a real number.
+    chars = _chars([body.system or "", body.tools or [], [m.content for m in body.messages]])
     return {"input_tokens": max(chars // 4, 1)}

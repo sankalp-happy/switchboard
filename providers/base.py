@@ -21,6 +21,14 @@ class UnsupportedParameterError(ValueError):
         self.param = param
 
 
+class ProviderStreamError(RuntimeError):
+    """The provider reported a failure inside a stream that had begun with a 200."""
+
+    def __init__(self, event):
+        super().__init__(f"Provider sent an error mid-stream: {event}")
+        self.event = event
+
+
 def rate_limit_headers(response: httpx.Response) -> Dict[str, str]:
     """The headers core/key_manager.py tracks quota with."""
     result = {k: v for k, v in response.headers.items() if k.lower().startswith("x-ratelimit")}
@@ -90,5 +98,5 @@ class LLMProvider(ABC):
                         return
                     event = json.loads(event)
                     if not isinstance(event, dict) or event.get("error"):
-                        raise RuntimeError(f"Provider sent an error mid-stream: {event}")
+                        raise ProviderStreamError(event)
                     yield event

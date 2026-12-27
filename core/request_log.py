@@ -41,7 +41,10 @@ async def record(entry: RequestRecord) -> None:
     try:
         hit = entry.cache == "HIT"
         price = await pricing.find(entry.provider, entry.provider_model)
-        value = price.cost(entry.prompt_tokens, entry.completion_tokens) if price else None
+        value = price.cost(
+            entry.prompt_tokens, entry.completion_tokens,
+            entry.cached_tokens, entry.cache_write_tokens,
+        ) if price else None
         if hit:
             cost, saved = 0.0, value
         else:

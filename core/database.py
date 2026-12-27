@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS model_prices (
     model TEXT NOT NULL,
     input_per_mtok REAL NOT NULL,                 -- USD per million tokens
     output_per_mtok REAL NOT NULL,
+    cached_input_per_mtok REAL,                   -- NULL = same as input, here and below
+    cache_write_per_mtok REAL,
     PRIMARY KEY (provider, model)
 );
 
@@ -103,7 +105,9 @@ CREATE TABLE IF NOT EXISTS request_log (
     http_status INTEGER NOT NULL,
     stream INTEGER NOT NULL,
     cache TEXT NOT NULL,                          -- HIT | MISS | BYPASS
-    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,     -- including the next two
+    cached_tokens INTEGER NOT NULL DEFAULT 0,     -- read from the provider's prompt cache
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL,                                -- NULL = no price known
     saved_usd REAL,                               -- what a cache hit would have cost
@@ -115,6 +119,15 @@ CREATE TABLE IF NOT EXISTS request_log (
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at);
 CREATE INDEX IF NOT EXISTS idx_request_log_client ON request_log(client_key_id, created_at, cost_usd);
 """
+
+# Columns that databases created by an earlier version do not have yet.
+ADDED_COLUMNS = [
+    ("api_keys", "rate_limit_resets_at", "TEXT"),
+    ("model_prices", "cached_input_per_mtok", "REAL"),
+    ("model_prices", "cache_write_per_mtok", "REAL"),
+    ("request_log", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("request_log", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 # ---------------------------------------------------------------------------
 # Singleton connection — avoids "database is locked" under concurrency
@@ -152,12 +165,12 @@ async def init_db():
     await db.commit()
 
     # --- lightweight migrations ---
-    cursor = await db.execute("PRAGMA table_info(api_keys)")
-    cols = {row[1] for row in await cursor.fetchall()}
-    if "rate_limit_resets_at" not in cols:
-        await db.execute("ALTER TABLE api_keys ADD COLUMN rate_limit_resets_at TEXT")
-        await db.commit()
-        logger.info("Migrated: added rate_limit_resets_at column")
+    for table, column, definition in ADDED_COLUMNS:
+        cursor = await db.execute(f"PRAGMA table_info({table})")
+        if column not in {row[1] for row in await cursor.fetchall()}:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            await db.commit()
+            logger.info("Migrated: added column %s.%s", table, column)
 
     logger.info("Database schema initialized successfully.")
 

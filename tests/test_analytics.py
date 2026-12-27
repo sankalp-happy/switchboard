@@ -11,7 +11,7 @@ from prometheus_client import REGISTRY
 from cache.redis_client import CacheHit
 from core import pricing, request_log
 from core.config import settings
-from core.database import get_db
+from core.database import get_db, init_db
 from core.key_manager import key_manager
 from core.schemas import ChatCompletionResponse, RequestRecord
 from gateway import main as gateway_main
@@ -56,6 +56,20 @@ async def prices(clean_db):
 async def test_cost(prices):
     assert await pricing.cost("acme", "m", 1000, 500) == pytest.approx(0.007)
     assert (await record())["cost_usd"] == pytest.approx(0.007)
+
+
+async def test_prompt_cache_prices(prices):
+    """prompt_tokens is the total: 1000 = 600 read + 300 written + 100 plain."""
+    tokens = {"cached_tokens": 600, "cache_write_tokens": 300}
+    # No prices for them: everything at $2.
+    assert (await record(**tokens))["cost_usd"] == pytest.approx(0.007)
+    await pricing.set_price("acme", "m", 2, 10, 0.1, 2.5)
+    row = await record(**tokens)
+    # 100 * 2 + 600 * 0.1 + 300 * 2.5 + 500 * 10 = 6010 millionths
+    assert row["cost_usd"] == pytest.approx(0.00601)
+    assert (row["prompt_tokens"], row["cached_tokens"], row["cache_write_tokens"]) == (1000, 600, 300)
+    await pricing.set_price("acme", "m", 2, 10, 0)  # free is not the same as unset
+    assert await pricing.cost("acme", "m", 1000, 0, 1000) == 0
 
 
 async def test_unknown_price_is_null_not_zero():
@@ -113,6 +127,40 @@ async def test_defaults_are_seeded_once():
     pricing._prices = None  # what a restart does
     assert await pricing.cost(provider, model, 1, 1) is None
     assert await pricing.cost(changed_provider, changed_model, 1_000_000, 0) == 42
+
+
+async def test_a_database_of_an_earlier_version_is_upgraded():
+    """It gets the new columns, and cache prices only next to list prices nobody changed."""
+    (kept, changed, deleted) = pricing.DEFAULT_PRICES[-3:]
+    db = await get_db()
+    try:
+        await db.executescript("""
+            DROP TABLE model_prices;
+            CREATE TABLE model_prices (provider TEXT NOT NULL, model TEXT NOT NULL,
+                input_per_mtok REAL NOT NULL, output_per_mtok REAL NOT NULL,
+                PRIMARY KEY (provider, model));
+            ALTER TABLE request_log DROP COLUMN cached_tokens;
+            ALTER TABLE request_log DROP COLUMN cache_write_tokens;
+            PRAGMA user_version = 1;
+        """)
+        await db.execute("INSERT INTO model_prices VALUES (?, ?, ?, ?)", kept[:4])
+        await db.execute("INSERT INTO model_prices VALUES (?, ?, 42, 42)", changed[:2])
+        await db.commit()
+        pricing._prices = None
+        await init_db()
+        await init_db()
+
+        listed = {p["model"]: tuple(p.values()) for p in await pricing.list_prices()}
+        assert listed == {kept[1]: kept, changed[1]: (*changed[:2], 42, 42, None, None)}
+        assert deleted[1] not in listed
+        assert (await record(cached_tokens=7))["cached_tokens"] == 7
+
+        # An operator who then clears a cache price does not get it back.
+        await pricing.set_price(*kept[:4])
+        pricing._prices = None
+        assert (await pricing.find(*kept[:2])).cached_input_per_mtok is None
+    finally:
+        pricing._prices = None
 
 
 async def test_prices_are_not_queried_per_request(monkeypatch):
@@ -233,6 +281,8 @@ async def test_analytics_totals(admin_client):
     for latency in range(1, 21):
         await record(latency_ms=latency, caller_name="big")
     await record(cache="HIT", latency_ms=0.1, attempts=0)
+    # Without a price of their own, cached tokens cost what the others do.
+    await (await get_db()).execute("UPDATE request_log SET cached_tokens = 5 WHERE cache = 'HIT'")
     await record(status="error", http_status=502, latency_ms=9999, provider="other",
                  prompt_tokens=0, completion_tokens=0)
     await record(status="rejected", http_status=429, provider=None, provider_model=None,
@@ -244,7 +294,7 @@ async def test_analytics_totals(admin_client):
     assert (body["hours"], body["bucket"]) == (24, "hour")
     assert body["totals"] == {
         "requests": 24, "errors": 1, "rejected": 1, "cache_hits": 1,
-        "prompt_tokens": 22_000, "completion_tokens": 11_000,
+        "prompt_tokens": 22_000, "cached_tokens": 5, "completion_tokens": 11_000,
         "cost_usd": pytest.approx(0.14), "saved_usd": pytest.approx(0.007),
         "unpriced_requests": 1, "latency_p50_ms": 11, "latency_p95_ms": 20,
     }
@@ -347,7 +397,8 @@ async def test_bad_parameters_are_rejected(admin_client, path):
 
 async def test_price_crud(admin_client):
     price = {"provider": "Acme", "model": "openai/new", "input_per_mtok": 1, "output_per_mtok": 3}
-    stored = {**price, "provider": "acme"}
+    unset = {"cached_input_per_mtok": None, "cache_write_per_mtok": None}
+    stored = {**price, "provider": "acme", **unset}
     response = await admin_client.put("/admin/prices", json=price)
     assert (response.status_code, response.json()) == (200, stored)
     assert await pricing.cost("acme", "openai/new", 1_000_000, 0) == 1
@@ -356,9 +407,15 @@ async def test_price_crud(admin_client):
     assert await pricing.cost("acme", "openai/new", 1_000_000, 0) == 5
     listed = (await admin_client.get("/admin/prices")).json()["prices"]
     assert listed == [
-        {"provider": "acme", "model": "m", "input_per_mtok": 2, "output_per_mtok": 10},
+        {"provider": "acme", "model": "m", "input_per_mtok": 2, "output_per_mtok": 10,
+         **unset},
         {**stored, "input_per_mtok": 5},
     ]
+
+    cache = {"cached_input_per_mtok": 0.5, "cache_write_per_mtok": 1.25}
+    response = await admin_client.put("/admin/prices", json={**price, **cache})
+    assert response.json() == {**stored, **cache}
+    assert (await admin_client.get("/admin/prices")).json()["prices"][1] == {**stored, **cache}
 
     params = {"provider": "acme", "model": "openai/new"}
     assert (await admin_client.delete("/admin/prices", params=params)).status_code == 200
@@ -368,7 +425,7 @@ async def test_price_crud(admin_client):
 
 @pytest.mark.parametrize("change", [
     '"input_per_mtok": -1', '"input_per_mtok": Infinity', '"input_per_mtok": NaN',
-    '"input_per_mtok": null', '"model": " "', '"provider": "<b>"',
+    '"input_per_mtok": null', '"cached_input_per_mtok": -1', '"model": " "', '"provider": "<b>"',
 ])
 async def test_bad_prices_are_rejected(admin_client, change):
     body = '{"provider": "acme", "model": "x", "input_per_mtok": 1, "output_per_mtok": 1, %s}'

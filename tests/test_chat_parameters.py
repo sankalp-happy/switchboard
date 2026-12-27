@@ -207,7 +207,9 @@ async def test_anthropic_reads_every_content_block(send):
                 "name": "get_weather", "arguments": '{"city": "Oslo"}'}}],
         },
     }]
-    assert body["usage"] == {"prompt_tokens": 105, "completion_tokens": 3, "total_tokens": 108}
+    assert body["usage"] == {
+        "prompt_tokens": 105, "completion_tokens": 3, "total_tokens": 108,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}}
 
 
 @pytest.mark.asyncio
