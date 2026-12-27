@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Failover no longer skips a healthy key.** When the best key was not the first one in
+  the database, the first key was never tried, and the request failed with a key still
+  available. The router now tries the best key first and then every other enabled key
+  exactly once.
 - **`stream: true` is now rejected with HTTP 400** instead of being silently ignored.
   The gateway returns an OpenAI-compatible error (`{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}`)
   when a client sends `stream: true`. The `payload["stream"] = False` lines in

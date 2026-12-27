@@ -67,11 +67,9 @@ The registry is a plain dict at `routing/router.py:34`:
 
 ### The loop
 
-The router fetches all enabled keys for the provider and iterates. On attempt 0 it calls
-`get_available_key()` to get the *best* key; on later attempts it walks the list in id
-order. A `tried_key_ids` set skips any key already attempted, so the best-key and
-walk-the-list strategies cannot double-try the same key. Every attempt after the first
-increments `KEY_SWITCHES` and logs.
+The router calls `get_available_key()` for the *best* key, puts it first, and follows it with
+every other enabled key in id order. Each key is tried exactly once. Every attempt after the
+first increments `KEY_SWITCHES` and logs.
 
 A fresh `provider` instance is constructed per attempt, because the API key is a constructor
 argument.
@@ -104,7 +102,7 @@ All API keys exhausted for provider 'groq'. Tried 3 key(s). Last error: ...
    +-- get_all_keys(provider) --> RuntimeError if none --> 502
    |
    v
-for each key (best first, then by id, skipping tried)
+for each key (best first, then the others by id)
    |
    +-- success ------------------> update limits, metrics, usage, RETURN
    +-- 429 --> mark exhausted ---> next key

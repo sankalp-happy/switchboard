@@ -9,7 +9,6 @@ No cost routing, no strategy matrix. Just:
 
 import logging
 import httpx
-from typing import Set
 
 from core.schemas import ChatCompletionRequest, ProviderResult
 from core.key_manager import key_manager
@@ -52,7 +51,6 @@ class Router:
         Try available keys in order of remaining quota.
         Retry with the next key on 429 or rate-limit exhaustion.
         """
-        tried_key_ids: Set[int] = set()
         last_error = None
         provider_name = request.provider or self.provider_name
         if provider_name not in self.provider_registry:
@@ -60,26 +58,15 @@ class Router:
             raise ValueError(f"Unknown provider '{provider_name}'. Valid providers: {valid}")
 
         try:
+            best = await key_manager.get_available_key(provider_name)
             all_keys = await key_manager.get_all_keys(provider_name)
         except RuntimeError as e:
             raise Exception(str(e)) from e
 
-        # Cycle through all enabled keys once per request
-        for attempt, (api_key, key_id) in enumerate(all_keys):
-            try:
-                if attempt == 0:
-                    api_key, key_id = await key_manager.get_available_key(provider_name)
-            except RuntimeError as e:
-                last_error = e
-                if attempt == 0:
-                    api_key, key_id = all_keys[0]
-                else:
-                    continue
+        # Best key first, then every other enabled key exactly once.
+        keys = [best] + [key for key in all_keys if key[1] != best[1]]
 
-            if key_id in tried_key_ids:
-                continue
-            tried_key_ids.add(key_id)
-
+        for attempt, (api_key, key_id) in enumerate(keys):
             if attempt > 0:
                 KEY_SWITCHES.inc()
                 logger.info(f"Switched to key id={key_id} (attempt {attempt + 1})")
@@ -160,5 +147,5 @@ class Router:
 
         raise Exception(
             f"All API keys exhausted for provider '{provider_name}'. "
-            f"Tried {len(tried_key_ids)} key(s). Last error: {last_error}"
+            f"Tried {len(keys)} key(s). Last error: {last_error}"
         )
