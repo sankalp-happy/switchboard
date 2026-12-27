@@ -17,11 +17,11 @@ from gateway import limits
 from gateway.auth import Caller, require_client
 from gateway.completions import RequestLog, _as_gateway_error
 from gateway.completions import router as provider_router
-from gateway.errors import GatewayError
+from gateway.errors import GatewayError, OpenAIRoute
 from providers.base import LLMProvider, rate_limit_headers
 
 logger = logging.getLogger("switchboard.models")
-router = APIRouter()
+router = APIRouter(route_class=OpenAIRoute)
 
 
 def _url(provider: LLMProvider, path: str) -> str:

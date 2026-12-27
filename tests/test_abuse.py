@@ -169,7 +169,7 @@ async def test_odd_input_is_a_client_error(client_scope_client, mock_upstream):
         "/v1/embeddings", json={"model": "groq/e", "input": "x", "messages": [], "n": 500})
     assert response.status_code == 200
     long_name = await client_scope_client.post("/v1/chat/completions", json={**CHAT, "model": "m" * 201})
-    assert long_name.status_code == 422
+    assert long_name.status_code == 400 and long_name.json()["error"]["param"] == "model"
     for path, extra in (("/v1/messages", {"max_tokens": 5}), ("/v1/messages/count_tokens", {})):
         body = {"model": "m" * 201, "messages": CHAT["messages"], **extra}
         assert (await client_scope_client.post(path, json=body)).status_code in (400, 422)

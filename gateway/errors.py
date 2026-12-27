@@ -1,8 +1,14 @@
 """One exception for every failure a /v1 caller sees, rendered in the OpenAI error shape."""
 
+import uuid
+
 import httpx
+from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
+
 from core.request_log import redact
-from fastapi.responses import JSONResponse
 
 
 class GatewayError(Exception):
@@ -38,3 +44,32 @@ class GatewayError(Exception):
             result.headers["Retry-After"] = retry_after
         result.error |= error | {"message": message}
         return result
+
+
+class OpenAIRoute(APIRoute):
+    """Renders every failure, including the auth guard's and body validation, as OpenAI does."""
+    param_names: dict[str, str] = {}  # what the endpoint calls a chat parameter, if not the same
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except GatewayError as e:
+                error = e
+                if param := error.error.get("param"):
+                    error.error["param"] = self.param_names.get(param, param)
+            except HTTPException as e:
+                kind = "server_error" if e.status_code >= 500 else "invalid_request_error"
+                error = GatewayError(e.status_code, str(e.detail), kind, dict(e.headers or {}))
+            except RequestValidationError as e:
+                problem = e.errors()[0]
+                where = problem["loc"][1] if len(problem["loc"]) > 1 else None
+                param = where if isinstance(where, str) else None
+                error = GatewayError(400, f"{param or 'body'}: {problem['msg']}",
+                                     "invalid_request_error", param=param)
+            error.headers.setdefault("X-Request-ID", uuid.uuid4().hex)
+            return error.response()
+
+        return handle

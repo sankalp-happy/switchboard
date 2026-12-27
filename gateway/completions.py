@@ -33,7 +33,7 @@ from core.schemas import (
 )
 from gateway import limits
 from gateway.auth import Caller, require_client
-from gateway.errors import GatewayError
+from gateway.errors import GatewayError, OpenAIRoute
 from providers.base import UnsupportedParameterError
 from routing.router import Router
 
@@ -41,7 +41,7 @@ logger = logging.getLogger("switchboard.gateway")
 
 router = Router()
 cache = RedisCache()
-completions_router = APIRouter()
+completions_router = APIRouter(route_class=OpenAIRoute)
 
 
 class RequestLog:

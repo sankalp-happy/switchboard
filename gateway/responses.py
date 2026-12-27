@@ -15,10 +15,8 @@ import uuid
 from functools import partial
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.exceptions import RequestValidationError
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
-from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.request_log import redact
@@ -26,7 +24,7 @@ from core.schemas import ChatCompletionRequest
 from gateway import limits
 from gateway.auth import Caller, require_client
 from gateway.completions import ChunkStream, EventStreamResponse, complete
-from gateway.errors import GatewayError
+from gateway.errors import GatewayError, OpenAIRoute
 from gateway.messages import _content, _event, _pack_id, _text, _unpack_id
 
 logger = logging.getLogger("switchboard.responses")
@@ -43,31 +41,8 @@ PARAM_NAMES = {
 }
 
 
-class ResponsesRoute(APIRoute):
-    """Renders every failure, including the auth guard's and body validation, as OpenAI does."""
-
-    def get_route_handler(self):
-        handler = super().get_route_handler()
-
-        async def handle(request: Request) -> Response:
-            try:
-                return await handler(request)
-            except GatewayError as e:
-                error = e
-                if param := error.error.get("param"):
-                    error.error["param"] = PARAM_NAMES.get(param, param)
-            except HTTPException as e:
-                kind = "server_error" if e.status_code >= 500 else "invalid_request_error"
-                error = GatewayError(e.status_code, str(e.detail), kind, dict(e.headers or {}))
-            except RequestValidationError as e:
-                problem = e.errors()[0]
-                where = problem["loc"][1] if len(problem["loc"]) > 1 else None
-                param = where if isinstance(where, str) else None
-                error = _refusal(param, f"{param or 'body'}: {problem['msg']}")
-            error.headers.setdefault("X-Request-ID", uuid.uuid4().hex)
-            return error.response()
-
-        return handle
+class ResponsesRoute(OpenAIRoute):
+    param_names = PARAM_NAMES
 
 
 router = APIRouter(route_class=ResponsesRoute)
