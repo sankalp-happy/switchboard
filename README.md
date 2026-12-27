@@ -279,7 +279,7 @@ curl -X POST http://localhost:8000/v1/chat/completions \
 | Header                  | Description                                         |
 | ----------------------- | --------------------------------------------------- |
 | `X-Cache`               | `HIT` if served from semantic cache, `MISS` otherwise |
-| `X-Semantic-Similarity` | Cosine similarity score of the closest cached prompt |
+| `X-Semantic-Similarity` | Cosine similarity score of the closest cached prompt for the same model, provider and parameters |
 | `X-Provider`            | The provider that served the request                |
 | `X-Latency-Ms`          | Provider response time in milliseconds              |
 

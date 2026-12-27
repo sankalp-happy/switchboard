@@ -27,10 +27,11 @@ mode is silent: a caller receives a plausible answer to a question they did not 
    empty, return `(None, -1.0)` — nothing to embed.
 2. Embed it. If embedding fails or is disabled, return `(None, -1.0)`.
 3. `KEYS nexus:cache:*` to list every entry.
-4. `GET` each key, parse the JSON, and compute cosine similarity between the request
+4. `GET` each key and parse the JSON. Skip the entry unless its `scope` equals the
+   request's (see [Scope](#scope)). Otherwise compute cosine similarity between the request
    embedding and the stored one:
    `dot(a, b) / (norm(a) * norm(b))`, in numpy.
-5. Track the single best match and its score across all entries.
+5. Track the single best match and its score across the entries in scope.
 6. If the best score is `>= 0.9`, parse `best_match["response"]` into a
    `ChatCompletionResponse` and return it with the score. Otherwise return
    `(None, highest_similarity)`.
@@ -51,28 +52,39 @@ succeeds writes with `SETEX` at the 1-hour TTL:
 {
   "embedding": [0.013, -0.041, "..."],
   "response":  { "...": "the full ChatCompletionResponse, model_dump(exclude_unset=True)" },
-  "original_model": "llama-3.1-8b-instant"
+  "scope": {"model": "llama-3.1-8b-instant", "provider": "groq", "temperature": 0.7}
 }
 ```
 
 A failed embedding logs a warning and skips the write entirely.
 
+## Scope
+
+A cached answer is only valid for a request that would have been sent to the same model with
+the same settings. `_scope(request)` captures that: the model, the provider, and every other
+parameter the caller set, except `messages` and `stream`. A parameter left out and one sent
+as `null` count as the same thing.
+
+Parameters are deliberately not listed by name. Anything new is part of the scope
+automatically, so the worst case is a missed hit rather than a wrong answer.
+
+`gateway/main.py` fills in the default provider before the lookup, so omitting `provider` and
+naming the default explicitly share entries.
+
+Entries written before scopes existed have no `scope` field. They never match, and expire
+within the hour.
+
 ## The cache key
 
-`_generate_key` hashes `f"{model}_{temperature}_{messages_json}"` with SHA-256:
+`_generate_key` hashes the scope and the messages, serialised with `sort_keys=True`, with
+SHA-256:
 
 ```
 nexus:cache:<sha256 hex>
 ```
 
-Messages are serialised with `sort_keys=True` for stability. Model and temperature are
-included so that different generation parameters do not share a cache entry.
-
-**But the key structure does not actually gate retrieval.** The read path scans
-`nexus:cache:*` and returns the best cosine match from the *entire* keyspace, ignoring key
-structure completely. So a cached entry written for one model can be returned for a request
-naming a different model, as long as the prompts embed close enough. The key's only real
-function is deduplicating writes for identical requests.
+The key does not gate retrieval, because the read path scans `nexus:cache:*`. The `scope`
+comparison does. The key's only real function is deduplicating writes for identical requests.
 
 ## Disabling the cache
 

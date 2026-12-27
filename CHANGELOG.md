@@ -13,6 +13,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the database, the first key was never tried, and the request failed with a key still
   available. The router now tries the best key first and then every other enabled key
   exactly once.
+- **The semantic cache no longer returns another model's answer.** A hit now requires the
+  same model, the same provider and the same request parameters. Previously any prompt that
+  was similar enough matched, whichever model had answered it. Existing cache entries do
+  not record this information, so they count as misses until they expire.
 - **`stream: true` is now rejected with HTTP 400** instead of being silently ignored.
   The gateway returns an OpenAI-compatible error (`{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}`)
   when a client sends `stream: true`. The `payload["stream"] = False` lines in

@@ -33,16 +33,14 @@ another's cached response.
 
 **Why:** `CLIENT_TOKENS` is a comma-separated list by design — `.env.example` describes
 handing individual entries to different API callers. But the cache does not know who is
-asking. `cache/redis_client.py:50` builds the key from `model + temperature + messages`
-with no caller component, and it would not matter if it did: `get_cached_response` at
-`:61` runs `KEYS nexus:cache:*` at `:75` and returns the best cosine match above 0.9 from
-the **entire** keyspace, ignoring key structure completely. `gateway/main.py:278` calls it
-with only the request — `require_client` has already run at `:246` but the token is never
-threaded through. So in any deployment with more than one client token, caller B asking
+asking. `RedisCache._scope` in `cache/redis_client.py` limits a hit to the same model,
+provider and parameters, but has no caller component. `gateway/main.py` calls the cache with
+only the request — `require_client` has already run but the token is never threaded through. So in any deployment with more than one client token, caller B asking
 something semantically close to caller A's prompt receives A's response.
 
 **Context:** The fix is to pass the authenticated caller through from `require_client`
-into the cache and scope both the write key and the scan to `nexus:cache:{caller_hash}:*`.
+into the cache and add it to the scope, or scope both the write key and the scan to
+`nexus:cache:{caller_hash}:*`.
 Hash the token rather than storing it. This touches the same two functions as the
 keyspace-scan item below, so the two are cheaper done together than separately — and
 namespacing the scan shrinks it, which partially addresses that item as a side effect.
