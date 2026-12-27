@@ -15,11 +15,12 @@ but it is used only by the semantic cache for embeddings, not by any completion 
 ```python
 class LLMProvider(ABC):
     async def generate(self, request: ChatCompletionRequest) -> ProviderResult: ...
+    def stream(self, request: ChatCompletionRequest) -> AsyncIterator[dict]: ...
     async def health_check(self) -> bool: ...
     async def get_cost_per_token(self) -> Dict[str, float]: ...
 ```
 
-Only `generate` is actually called. `health_check` and `get_cost_per_token` are implemented
+Only `generate` and `stream` are actually called. `health_check` and `get_cost_per_token` are implemented
 by all three adapters but invoked by nothing — no route, no router path, no metric. Treat
 them as reserved surface: `get_cost_per_token` in particular returns rough hardcoded
 estimates (and zeros for Anthropic) that no code depends on and nobody has verified.
@@ -30,7 +31,7 @@ settings fallback exists for direct instantiation.
 
 ## `ProviderResult`
 
-`core/schemas.py:34`. What `generate` returns.
+`core/schemas.py:60`. What `generate` returns.
 
 | Field | Type | Set by |
 |---|---|---|
@@ -44,9 +45,24 @@ settings fallback exists for direct instantiation.
 lowercased name starts with `x-ratelimit`, passed through verbatim for
 `core/key_manager.py` to parse.
 
+## Streaming
+
+`stream` is an async generator of OpenAI `chat.completion.chunk` dicts. An adapter only
+translates events; everything the vendors have in common lives elsewhere:
+
+- `LLMProvider._events(payload)` in `providers/base.py` sends the request, turns an HTTP error
+  into `httpx.HTTPStatusError`, parses the server-sent events, and raises if one of them is an
+  error.
+- `Router.stream_request` handles failover, checks that every choice got a `finish_reason`,
+  records metrics, and shows usage to the client only if it asked.
+- `gateway/main.py` writes the events and closes everything when the client disconnects.
+
+An adapter puts token counts in `usage` on any chunk, as soon as it knows them. The latest one
+wins, so a stream that breaks is still counted for what was reported by then.
+
 ## The registry
 
-`routing/router.py:34`:
+`routing/router.py:39`:
 
 ```python
 providers = {
@@ -80,6 +96,9 @@ parameters are the vendor's to reject, and its error message is passed back to t
 
 The response is passed through too, including fields SwitchBoard does not know. Only values
 a partial response may leave out (`id`, `created`, `usage`, a null `content`) are filled in.
+
+Streams always ask the vendor for `stream_options.include_usage`, because per-key accounting
+needs it. Groq's `x_groq` field is read as a fallback for usage and for errors.
 
 `response.raise_for_status()` is what turns an upstream error into the
 `httpx.HTTPStatusError` the router's failover loop is written around.
@@ -140,7 +159,7 @@ The adapter sends `anthropic-version: 2023-06-01`. The newer `2026-10-21` reject
    abstract methods. In `generate`: time the call, `raise_for_status()`, map the
    response into `ChatCompletionResponse`, collect `x-ratelimit*` headers, and return a
    `ProviderResult` with `provider` set to your registry name and `latency_ms` filled in.
-2. **Register it.** Add it to the dict at `routing/router.py:34`. The name you use there is
+2. **Register it.** Add it to the dict at `routing/router.py:39`. The name you use there is
    what callers pass as `provider` in the request body.
 3. **Add the setting.** A new `<VENDOR>_API_KEY` field on `Settings` in `core/config.py` if
    you want an environment fallback, plus a line in `.env.example` and the compose

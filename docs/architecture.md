@@ -34,21 +34,19 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
 
 ## Request flow
 
-`gateway/main.py:245-309`, `chat_completions`.
+`gateway/main.py:342-408`, `chat_completions`.
 
 1. **Authenticate.** `Depends(require_client)` runs before the handler body. Unauthenticated
    callers never reach any provider quota. See [auth.md](auth.md).
-2. **Reject streaming.** `request.stream` truthy returns HTTP 400 with an OpenAI-shaped
-   error body (`gateway/main.py:258`). This is done in the handler rather than as a Pydantic
-   validator so the response carries `error.message` / `error.type` / `error.param`, which
-   is what OpenAI clients read — a validator would produce a 422 with Pydantic's own error
-   list instead.
-3. **Cache lookup.** `cache.get_cached_response(request)` returns
+2. **Resolve the provider.** An omitted `provider` becomes the router's default, so that both
+   spellings are the same request to the cache.
+3. **Cache lookup.** Streams skip this step and step 5. `cache.get_cached_response(request)` returns
    `(response_or_None, highest_similarity)`. On a hit: increment `CACHE_HITS`, set
    `X-Cache: HIT` and `X-Semantic-Similarity`, return immediately — the provider is never
    called. Any exception here is caught and logged as a warning; a broken cache degrades to
    a miss rather than failing the request.
-4. **Route.** On a miss, increment `CACHE_MISSES` and call `router.route_request(request)`.
+4. **Route.** On a miss, increment `CACHE_MISSES` and call `router.route_request(request)`,
+   or `router.stream_request(request)` for a stream.
    See [routing-and-keys.md](routing-and-keys.md).
 5. **Write back.** `cache.set_cached_response(...)`, also best-effort — a failure is logged
    and the response is still returned.
@@ -62,7 +60,7 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
    underlying message in `detail`.
 
 ```
-request ──► auth ──► stream check ──► cache ──HIT──► response (X-Cache: HIT)
+request ──► auth ──► parse body ────► cache ──HIT──► response (X-Cache: HIT)
                                         │
                                        MISS
                                         ▼
@@ -75,7 +73,7 @@ request ──► auth ──► stream check ──► cache ──HIT──►
 
 ## Startup flow
 
-`gateway/main.py:46-83`, the `lifespan` context manager.
+`gateway/main.py:51-88`, the `lifespan` context manager.
 
 1. `init_db()` — create the schema if absent, run the lightweight column migration.
 2. `key_manager.seed_from_env()` — if `GROQ_API_KEY` is set *and* there are no `groq` rows
@@ -95,8 +93,8 @@ On shutdown both tasks are cancelled.
 
 | Task | Interval | Defined at | What it does |
 |---|---|---|---|
-| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py:86-98` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
-| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py:101-115` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
+| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py:91-103` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
+| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py:106-120` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
 
 Both loops swallow non-cancellation exceptions and log a warning, so a transient database
 error does not silently kill the task for the lifetime of the process.

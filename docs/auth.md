@@ -129,4 +129,4 @@ entry — otherwise Prometheus scrapes will start returning 403.
   at P1; see [caching.md](caching.md).
 - **Prometheus holds a full admin credential.** `/metrics` reuses the admin scope rather
   than having a metrics-only one, so the Prometheus container can also call `/admin/*`. The
-  suggested fix, noted inline at `gateway/main.py:233-236`, is a `METRICS_TOKENS` scope.
+  suggested fix, noted inline at `gateway/main.py:238-241`, is a `METRICS_TOKENS` scope.

@@ -7,7 +7,8 @@ the OpenAI shape.
 import json
 import time
 import httpx
-from typing import Any, Dict, List
+from contextlib import aclosing
+from typing import Any, AsyncIterator, Dict, List
 
 from providers.base import (
     LLMProvider,
@@ -214,6 +215,59 @@ class AnthropicProvider(LLMProvider):
             latency_ms=latency_ms,
             rate_limit_headers=rate_limit_headers(response),
         )
+
+    async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[dict]:
+        payload = {**self._build_payload(request), "stream": True}
+        base = {"object": "chat.completion.chunk", "created": int(time.time())}
+        usage: dict = {}
+        tool_index = -1
+        has_arguments = True
+
+        def chunk(delta: dict, finish_reason: str | None = None) -> dict:
+            choice = {"index": 0, "delta": delta, "finish_reason": finish_reason}
+            return {**base, "choices": [choice], "usage": _usage(usage).model_dump()}
+
+        def tool_delta(call: dict) -> dict:
+            return chunk({"tool_calls": [{"index": tool_index, **call}]})
+
+        async with aclosing(self._events(payload)) as events:
+            async for event in events:
+                kind = event.get("type")
+                if kind == "message_start":
+                    message = event["message"]
+                    base |= {"id": message["id"], "model": message["model"]}
+                    usage = message.get("usage") or {}
+                    yield chunk({"role": "assistant", "content": ""})
+
+                elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
+                    block = event["content_block"]
+                    tool_index += 1
+                    has_arguments = False
+                    yield tool_delta({
+                        "id": block["id"],
+                        "type": "function",
+                        "function": {"name": block["name"], "arguments": ""},
+                    })
+
+                elif kind == "content_block_delta":
+                    delta = event["delta"]
+                    if delta["type"] == "text_delta":
+                        yield chunk({"content": delta["text"]})
+                    elif delta["type"] == "input_json_delta" and delta["partial_json"]:
+                        has_arguments = True
+                        yield tool_delta({"function": {"arguments": delta["partial_json"]}})
+
+                elif kind == "content_block_stop" and not has_arguments:
+                    # A call without arguments streams no JSON, but callers parse the result.
+                    has_arguments = True
+                    yield tool_delta({"function": {"arguments": "{}"}})
+
+                elif kind == "message_delta":
+                    # Cumulative counts, not increments; null means not reported here.
+                    counts = event.get("usage") or {}
+                    usage |= {k: v for k, v in counts.items() if v is not None}
+                    if stop_reason := event["delta"].get("stop_reason"):
+                        yield chunk({}, FINISH_REASONS.get(stop_reason, stop_reason))
 
     def _build_payload(self, request: ChatCompletionRequest) -> dict:
         """

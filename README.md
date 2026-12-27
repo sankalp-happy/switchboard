@@ -12,7 +12,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 
 ## Features
 
-- **OpenAI-Compatible API** — `/v1/chat/completions` works with any OpenAI client library, including tool calling and content parts. Streaming is not supported; see [Limitations](#limitations).
+- **OpenAI-Compatible API** — `/v1/chat/completions` works with any OpenAI client library, including streaming, tool calling and content parts; see [Limitations](#limitations).
 - **Semantic Caching** — Embedding-based similarity cache (powered by Google Gemini embeddings + Redis) that returns cached responses for semantically similar prompts, saving tokens and latency. Sends prompt text to Google; see [Data handling](#data-handling). Optional — leave `GOOGLE_API_KEY` unset to disable.
 - **Automatic Key Rotation** — Register multiple API keys per provider; the router picks the key with the most remaining quota and automatically fails over on 429 rate limits or auth errors.
 - **Per-Request Provider Selection** — Optionally set `provider` in the request body to target a specific vendor.
@@ -281,7 +281,7 @@ curl -X POST http://localhost:8000/v1/chat/completions \
 | `X-Cache`               | `HIT` if served from semantic cache, `MISS` otherwise |
 | `X-Semantic-Similarity` | Cosine similarity score of the closest cached prompt for the same model, provider and parameters |
 | `X-Provider`            | The provider that served the request                |
-| `X-Latency-Ms`          | Provider response time in milliseconds              |
+| `X-Latency-Ms`          | Provider response time in milliseconds. Not sent on streams |
 
 The cache matches on meaning, not on exact text. Asking the same thing a different way
 still hits:
@@ -394,6 +394,7 @@ Test modules:
 | `tests/test_semantic_cache.py` | Embedding-based cache logic       |
 | `tests/test_provider_routing.py` | Provider selection via request  |
 | `tests/test_chat_parameters.py` | Tools, content parts, parameter forwarding, Anthropic translation |
+| `tests/test_streaming.py`   | SSE streaming, mid-stream failures, client disconnects |
 | `tests/test_token_exhaustion.py` | Rate-limit exhaustion scenarios |
 
 ---
@@ -522,10 +523,9 @@ Things SwitchBoard does not currently do. These are known and tracked in
 - **The semantic cache lookup scans the full Redis keyspace** on every request
   (`KEYS` plus one `GET` per entry, then cosine similarity in Python). This is an MVP
   implementation and its cost grows with the cache size.
-- **`stream: true` is now rejected with HTTP 400.** The gateway validates the request
-  body and returns an OpenAI-compatible error (`{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}`)
-  rather than silently ignoring the parameter. `stream: false` and omitting `stream`
-  both work as normal (non-streamed). Do not rely on streaming.
+- **A stream cannot switch keys once it has started.** Failover happens only before the
+  first chunk. If the provider fails after that, the stream ends with an `error` event and
+  no `[DONE]`, and the client has to retry. Streams are never served from the cache.
 - **OpenAI compatibility depends on the provider.** Groq and Google receive your request
   as you sent it, so they accept or reject parameters themselves. Anthropic requests are
   translated, and a parameter with no equivalent (such as `seed`) returns HTTP 400 rather

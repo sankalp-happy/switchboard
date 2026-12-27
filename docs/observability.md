@@ -22,8 +22,9 @@ the gateway restarts.
 - **`key_label`** is the stringified `api_keys.id`, **not** the human `label` column. The
   name is historical. Correlate it with `GET /admin/stats` to get the readable name.
 - **`status`** on `provider_requests` is one of `success`, `rate_limited` (429),
-  `auth_error` (401), `server_error` (5xx), `client_error` (other 4xx), or `error` (any
-  non-HTTP exception).
+  `auth_error` (401), `server_error` (5xx), `client_error` (other 4xx), `error` (any
+  non-HTTP exception, including a stream that broke midway), or `cancelled` (a streaming
+  client disconnected).
 - **`direction`** on `tokens_processed` is `input` (prompt tokens) or `output` (completion
   tokens).
 
@@ -34,7 +35,8 @@ the gateway restarts.
 adapters' 120-second read timeout, so anything landing in `+Inf` is a timeout or a client-side failure rather
 than a slow response.
 
-Only successful calls are observed. Failed attempts appear in `provider_requests_total` with
+For a stream the latency is the time until it ended, not until the first chunk. Only
+successful calls are observed. Failed attempts appear in `provider_requests_total` with
 a non-`success` status but contribute no latency sample.
 
 ### Gauge caveat
@@ -99,7 +101,7 @@ Two operational consequences:
 - **If the file is missing, Docker creates a directory at that path** and Prometheus fails
   to read it. Run `./setup.sh`; do not create it by hand.
 
-Known gap, flagged inline at `gateway/main.py:233-236`: `/metrics` reuses the admin scope
+Known gap, flagged inline at `gateway/main.py:238-241`: `/metrics` reuses the admin scope
 rather than having a metrics-only one, so the Prometheus container holds a **full admin
 credential**. The suggested fix is a `METRICS_TOKENS` scope in `gateway/auth.py`.
 

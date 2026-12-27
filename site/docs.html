@@ -387,7 +387,7 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
             <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value.</td></tr>
             <tr><td><code>provider</code></td><td>string</td><td><code>SWITCHBOARD_PROVIDER</code></td><td><code>groq</code>, <code>google</code> or <code>anthropic</code>.</td></tr>
             <tr><td>anything else</td><td></td><td></td><td>Forwarded to Groq and Google. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
-            <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> is rejected with HTTP 400. See <a href="#limits">Limitations</a>.</td></tr>
+            <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> returns server-sent events. See <a href="#limits">Limitations</a> for what happens when a stream breaks.</td></tr>
           </tbody>
         </table>
       </div>
@@ -422,7 +422,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
             <tr><td><code>X-Cache</code></td><td><code>HIT</code> if served from the semantic cache, <code>MISS</code> otherwise.</td></tr>
             <tr><td><code>X-Semantic-Similarity</code></td><td>Cosine similarity of the closest cached prompt, to four decimals.</td></tr>
             <tr><td><code>X-Provider</code></td><td>The provider that served the request. Present on misses.</td></tr>
-            <tr><td><code>X-Latency-Ms</code></td><td>Provider response time in milliseconds. Present on misses.</td></tr>
+            <tr><td><code>X-Latency-Ms</code></td><td>Provider response time in milliseconds. Present on misses, except streams.</td></tr>
           </tbody>
         </table>
       </div>
@@ -769,7 +769,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h3 id="lifecycle">Request lifecycle</h3>
       <ol class="plain">
         <li><b>Validation.</b> The body is parsed into <span class="inline">ChatCompletionRequest</span>. Unknown providers are rejected before any network call.</li>
-        <li><b>Cache read.</b> Requests with tools or content parts skip the cache. For the rest, message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
+        <li><b>Cache read.</b> Streams and requests with tools or content parts skip the cache. For the rest, message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
         <li><b>Hit.</b> At <span class="inline">≥ 0.90</span> the stored <span class="inline">ChatCompletionResponse</span> is returned with <span class="inline">X-Cache: HIT</span> and the similarity score. No provider is contacted. A failure anywhere in this path is logged as a warning and treated as a miss; the cache can never take the gateway down.</li>
         <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, loads every enabled key for it, and starts with the best-quota key.</li>
         <li><b>Provider call.</b> The adapter posts over HTTPX and maps the vendor's reply onto the unified schema. Anthropic requests are translated: system messages become the top-level <span class="inline">system</span> field, and tools, tool results and images are converted both ways.</li>
@@ -826,6 +826,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
             <tr><td><code>tests/test_semantic_cache.py</code></td><td>Embedding-based cache logic.</td></tr>
             <tr><td><code>tests/test_provider_routing.py</code></td><td>Provider selection via the request body.</td></tr>
             <tr><td><code>tests/test_chat_parameters.py</code></td><td>Tools, content parts, parameter forwarding, Anthropic translation.</td></tr>
+            <tr><td><code>tests/test_streaming.py</code></td><td>SSE streaming, mid-stream failures, client disconnects.</td></tr>
             <tr><td><code>tests/test_usage_tracking.py</code></td><td>Per-key usage buckets and aggregation.</td></tr>
             <tr><td><code>tests/test_token_exhaustion.py</code></td><td>Rate-limit exhaustion scenarios.</td></tr>
           </tbody>
@@ -894,15 +895,14 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         where this fits.
       </p>
 
-      <h3 id="limit-streaming">Streaming is not implemented</h3>
+      <h3 id="limit-streaming">A stream cannot switch keys once it has started</h3>
       <p>
-        <span class="inline">ChatCompletionRequest</span> accepts a
-        <span class="inline">stream</span> field, but sending
-        <span class="inline">stream: true</span> returns an HTTP 400 with an
-        OpenAI-compatible error payload
-        (<span class="inline">{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}</span>).
-        <span class="inline">stream: false</span> and omitting <span class="inline">stream</span>
-        both work as normal, non-streamed. Streaming itself (SSE) is not implemented.
+        <span class="inline">stream: true</span> returns server-sent events in the OpenAI chunk
+        format, ending with <span class="inline">data: [DONE]</span>. Key failover happens only
+        before the first chunk. If the provider fails after that, or stops without a finish reason,
+        the stream ends with <span class="inline">{"error": {"message": "...", "type": "upstream_error"}}</span>
+        and no <span class="inline">[DONE]</span>, and the client has to retry. Streams bypass the
+        semantic cache.
       </p>
 
       <h3 id="limit-cache">Cache lookup is a linear scan</h3>

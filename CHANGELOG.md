@@ -9,6 +9,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Streaming.** `stream: true` returns server-sent events in the OpenAI chunk format for all
+  three providers; in 0.2.0 it was silently ignored. Keys fail over until the first chunk is
+  sent. After that a failure, or a stream that ends without a finish reason, reaches the
+  client as an `error` event with no `[DONE]`, so a cut-off answer never looks complete.
+  When the client disconnects, the request to the provider is closed. Streams bypass the
+  semantic cache and are counted in metrics and per-key usage.
 - **Tool calling, on all three providers.** `tools`, `tool_choice`, `tool_calls`, `tool`
   messages and null `content` are accepted, and tool calls are returned. Anthropic requests
   and responses are translated both ways.
@@ -40,11 +46,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same model, the same provider and the same request parameters. Previously any prompt that
   was similar enough matched, whichever model had answered it. Existing cache entries do
   not record this information, so they count as misses until they expire.
-- **`stream: true` is now rejected with HTTP 400** instead of being silently ignored.
-  The gateway returns an OpenAI-compatible error (`{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}`)
-  when a client sends `stream: true`. The `payload["stream"] = False` lines in
-  `providers/groq_provider.py` and `providers/google_provider.py` have been removed
-  since the gateway now catches this before reaching the providers.
 
 ## [0.2.0] — 2026-08-22
 
