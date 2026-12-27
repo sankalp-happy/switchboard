@@ -83,21 +83,21 @@ be untestable by this suite.
 
 ## Test suite map
 
-Ten files, roughly 1900 lines.
+Eleven files, roughly 2600 lines.
 
 | File | Lines | Covers |
 |---|---|---|
-| `conftest.py` | 152 | Bootstrap and fixtures (above) |
+| `conftest.py` | 169 | Bootstrap and fixtures (above) |
 | `test_auth.py` | 316 | Token parsing, fail-closed validation, bearer extraction, the full scope matrix, `WWW-Authenticate` |
-| `test_semantic_cache.py` | 255 | The 0.9 threshold admit/reject boundary, disabled-embeddings bypass, similarity header semantics, plus one live `integration` test |
+| `test_semantic_cache.py` | 333 | The 0.9 threshold admit/reject boundary, disabled-embeddings bypass, similarity header semantics, plus one live `integration` test |
 | `test_token_exhaustion.py` | 248 | The `scripts/token_exhaustion.py` load generator itself |
 | `test_usage_tracking.py` | 246 | Minute buckets, aggregation windows, cleanup |
 | `test_key_manager.py` | 202 | Encryption round-trip, masking, header and duration parsing, selection order, exhaustion, sweeper |
-| `test_chat_parameters.py` | 296 | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
-| `test_routing.py` | 214 | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
+| `test_chat_parameters.py` | 273 | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
+| `test_routing.py` | 210 | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
 | `test_admin_api.py` | 133 | Admin CRUD, `/health`, and that `app.version` tracks the `VERSION` file |
 | `test_provider_routing.py` | 102 | Per-request provider selection |
-| `test_stream_rejection.py` | 67 | `stream: true` returns 400 in the OpenAI error shape |
+| `test_streaming.py` | 323 | Chunk relay and translation, usage, failover before the first chunk, errors after it, client disconnects |
 
 `test_semantic_cache.py` is the worked example of the two-tier pattern: unit tests patch
 `RedisCache._get_embedding` with fixed vectors to exercise the cosine gate deterministically,
@@ -114,10 +114,10 @@ async def test_something_real():
 
 ### Coverage
 
-Measured at 68% overall. The thin areas are the provider adapters — Anthropic ~24%, Google
-and Groq ~30%, `gateway/main.py` ~47% — which is precisely where failover behaviour lives.
-Adapter tests that patch the class in the router registry (as `test_provider_routing.py`
-does) are the cheapest way to improve this.
+Measured at 88% overall. Every provider adapter and the router are at 90% or more. The thinnest
+file is `gateway/main.py` at 70%, mostly the startup flow and background tasks. For anything
+that calls a provider, use the `mock_upstream` fixture: it replaces only the network, so the
+adapter, router and gateway all run for real.
 
 ## CI
 

@@ -1,9 +1,11 @@
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.openapi.utils import get_openapi
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import AsyncIterator
 import asyncio
+import json
 import logging
 
 import httpx
@@ -267,33 +269,82 @@ def _upstream_rejection(response: httpx.Response) -> JSONResponse:
     return _error_response(response.status_code, {"type": "upstream_error", **error})
 
 
+def _sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def _stream_body(first: dict, chunks: AsyncIterator[dict]):
+    """
+    A failure after the first chunk can no longer change the HTTP status, so it becomes an
+    `error` event, which OpenAI clients raise. It is never followed by [DONE]: a reply that
+    was cut off must not look like one that finished.
+    """
+    try:
+        yield _sse(first)
+        async for chunk in chunks:
+            yield _sse(chunk)
+        yield "data: [DONE]\n\n"
+    except Exception as e:
+        logger.error(f"Provider stream failed after it started: {e!r}")
+        message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
+        yield _sse({"error": {"message": message, "type": "upstream_error"}})
+
+
+class _ChunkStream(StreamingResponse):
+    """
+    Closes `chunks`, and with it the upstream request, however the response ends. Starlette
+    does not close its iterator when the client disconnects.
+    """
+    def __init__(self, first: dict, chunks, provider: str):
+        super().__init__(
+            _stream_body(first, chunks),
+            media_type="text/event-stream",
+            headers={
+                "X-Cache": "MISS",
+                "X-Provider": provider,
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",  # stops nginx holding chunks back
+            },
+        )
+        self.chunks = chunks
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.chunks.aclose()
+
+
+async def _first_chunk(chunks, http_request: Request) -> dict | None:
+    """
+    Wait for the first chunk, trying other keys as needed. Returns None, with the upstream
+    request closed, if the client disconnects first; nothing else notices that, because
+    the response has not started.
+    """
+    async def client_gone():
+        while (await http_request.receive())["type"] != "http.disconnect":
+            pass
+
+    opening = asyncio.ensure_future(anext(chunks))
+    gone = asyncio.create_task(client_gone())
+    try:
+        await asyncio.wait({opening, gone}, return_when=asyncio.FIRST_COMPLETED)
+        return opening.result() if opening.done() else None
+    finally:
+        gone.cancel()
+        if not opening.done():
+            opening.cancel()
+            await asyncio.wait({opening})
+
+
 # exclude_unset: callers append the returned message to their next request, and some
 # providers reject keys that are null only because we declared them.
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse,
           response_model_exclude_unset=True,
           dependencies=[Depends(require_client)])
-async def chat_completions(request: ChatCompletionRequest, response: Response):
-    # Streaming is modelled in the schema but not implemented, and this used to
-    # be a silent downgrade: the adapters forced stream back to False and the
-    # caller got one complete object with a 200. An error is strictly better,
-    # because the caller learns the truth.
-    #
-    # Rejected here rather than as a validator on ChatCompletionRequest: a
-    # pydantic validator raises before the handler and FastAPI renders it as a
-    # 422 with pydantic's own error list, but OpenAI clients read
-    # error.message / error.type / error.param. Matching that shape is worth
-    # more to a caller than reusing the validation machinery.
-    if request.stream:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "error": {
-                    "message": "Streaming is not supported in this version of SwitchBoard.",
-                    "type": "unsupported_parameter",
-                    "param": "stream",
-                }
-            },
-        )
+async def chat_completions(
+    request: ChatCompletionRequest, response: Response, http_request: Request
+):
     # require_client has already run: the caller holds a CLIENT_TOKENS entry
     # (or an ADMIN_TOKENS one, which is a superset). Unauthenticated callers
     # never reach this body, so provider quota can no longer be spent by
@@ -304,10 +355,12 @@ async def chat_completions(request: ChatCompletionRequest, response: Response):
     # explicitly are the same request to the cache.
     request.provider = request.provider or router.provider_name
 
-    # 1. Check Cache
+    # 1. Check Cache. Streams bypass it.
     highest_similarity = -1.0
     try:
-        cached_response, highest_similarity = await cache.get_cached_response(request)
+        cached_response = None
+        if not request.stream:
+            cached_response, highest_similarity = await cache.get_cached_response(request)
         if cached_response:
             logger.info("Cache hit!")
             CACHE_HITS.inc()
@@ -322,6 +375,13 @@ async def chat_completions(request: ChatCompletionRequest, response: Response):
     # 2. Route Request to Provider (with automatic key rotation)
     try:
         logger.info("Cache miss. Routing request to provider.")
+        if request.stream:
+            chunks = router.stream_request(request)
+            first = await _first_chunk(chunks, http_request)
+            if first is None:
+                return Response(status_code=499)  # client closed request; nobody reads this
+            return _ChunkStream(first, chunks, request.provider)
+
         provider_result = await router.route_request(request)
 
         # 3. Store in Cache

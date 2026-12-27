@@ -1,7 +1,7 @@
 # Semantic cache
 
 `cache/redis_client.py`, class `RedisCache`. One instance is constructed at module scope in
-`gateway/main.py:242`.
+`gateway/main.py:247`.
 
 The cache matches on **meaning**, not on exact text. Two differently-worded prompts that
 embed close enough together return the same cached response.
@@ -20,6 +20,9 @@ distinct semantic statements. Lowering it trades correctness for hit rate, and t
 mode is silent: a caller receives a plausible answer to a question they did not ask.
 
 ## Read path
+
+Streaming requests bypass the cache in both directions; `gateway/main.py` never calls it for
+them.
 
 `get_cached_response(request)` returns a tuple `(response_or_None, highest_similarity)`.
 
@@ -64,7 +67,7 @@ A failed embedding logs a warning and skips the write entirely.
 
 A cached answer is only valid for a request that would have been sent to the same model with
 the same settings. `_scope(request)` captures that: the model, the provider, and every other
-parameter the caller set, except `messages` and `stream`. A parameter left out and one sent
+parameter the caller set, except `messages` and `stream` (always false here). A parameter left out and one sent
 as `null` count as the same thing.
 
 Parameters are deliberately not listed by name. Anything new is part of the scope

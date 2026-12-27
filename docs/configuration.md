@@ -43,7 +43,7 @@ failure rather than a runtime surprise:
 
 - `ADMIN_TOKENS` and `CLIENT_TOKENS` — `gateway/auth.py:96` calls `validate_auth_config()`
   at module import. See [auth.md](auth.md).
-- `SWITCHBOARD_PROVIDER` — `gateway/main.py:241` constructs `Router()` at module scope,
+- `SWITCHBOARD_PROVIDER` — `gateway/main.py:246` constructs `Router()` at module scope,
   which raises on an unknown provider name.
 
 `ENCRYPTION_KEY` is the exception: it is checked lazily, on the first encrypt or decrypt.
@@ -92,8 +92,8 @@ Not configurable. Change requires a code edit.
 | `RedisCache.similarity_threshold` | `0.9` | `cache/redis_client.py:32` | Minimum cosine similarity to count as a hit |
 | `RedisCache.embedding_model` | `gemini-embedding-001` | `cache/redis_client.py:30` | Embedding model |
 | `KeyManager.MIN_TOKENS_THRESHOLD` | `100` | `core/key_manager.py:108` | Below this remaining-token count a key is treated as exhausted |
-| `SWEEPER_INTERVAL_SECONDS` | `5` | `gateway/main.py:86` | Rate-limit sweeper period |
-| `USAGE_CLEANUP_INTERVAL_SECONDS` | `600` | `gateway/main.py:101` | Usage bucket cleanup period |
+| `SWEEPER_INTERVAL_SECONDS` | `5` | `gateway/main.py:91` | Rate-limit sweeper period |
+| `USAGE_CLEANUP_INTERVAL_SECONDS` | `600` | `gateway/main.py:106` | Usage bucket cleanup period |
 | usage bucket retention | 25 hours | `core/database.py:160` | How long minute buckets are kept |
 | `TIMEOUT` | `30.0` seconds, `120.0` for reads | `providers/base.py` | Upstream timeout. The read value is the longest silence allowed, so without streaming it bounds how long a completion may take |
 | `DEFAULT_MAX_TOKENS` | `8192` | `providers/anthropic_provider.py` | Used when the caller sets neither `max_tokens` nor `max_completion_tokens`, because the Anthropic API requires one |

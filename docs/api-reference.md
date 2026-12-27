@@ -7,11 +7,11 @@ Base URL is the gateway itself (`http://localhost:8000` by default). Every route
 
 | Method | Path | Guard | Defined at |
 |---|---|---|---|
-| POST | `/v1/chat/completions` | `require_client` | `gateway/main.py:245` |
-| GET | `/health` | none | `gateway/main.py:312` |
-| GET | `/metrics` | `require_admin` | `gateway/main.py:237` |
-| GET | `/openapi.json` | `require_admin` | `gateway/main.py:202` |
-| GET | `/docs` | none (empty shell) | `gateway/main.py:214` |
+| POST | `/v1/chat/completions` | `require_client` | `gateway/main.py:342` |
+| GET | `/health` | none | `gateway/main.py:411` |
+| GET | `/metrics` | `require_admin` | `gateway/main.py:242` |
+| GET | `/openapi.json` | `require_admin` | `gateway/main.py:207` |
+| GET | `/docs` | none (empty shell) | `gateway/main.py:219` |
 | POST | `/admin/keys` | `require_admin` | `gateway/admin.py:44` |
 | GET | `/admin/keys` | `require_admin` | `gateway/admin.py:55` |
 | DELETE | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:62` |
@@ -29,7 +29,7 @@ schema fetch, and the schema is admin-guarded.
 
 OpenAI-compatible chat completion. Accepts either a client or an admin token.
 
-### Request body — `ChatCompletionRequest` (`core/schemas.py:8`)
+### Request body — `ChatCompletionRequest` (`core/schemas.py:22`)
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -39,7 +39,7 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 | `max_tokens`, `max_completion_tokens` | `int?` | unset | Anthropic requires a limit, so it gets 8192 when both are unset |
 | `tools`, `tool_choice`, `parallel_tool_calls` | | unset | OpenAI shape for every provider |
 | `n` | `int?` | unset | 1 to 128. Groq and Anthropic accept only 1 |
-| `stream` | `bool?` | `false` | `true` is **rejected** with 400, see below |
+| `stream`, `stream_options` | `bool?`, `object?` | `false` | See [Streaming](#streaming) |
 | `provider` | `str?` | `null` | `groq`, `google`, or `anthropic`. Falls back to `SWITCHBOARD_PROVIDER` |
 | anything else | | | Kept and passed to the adapter. Never silently dropped |
 
@@ -50,7 +50,7 @@ requests are translated, and a field without an equivalent is rejected with 400.
 `provider` is stripped from the payload before it is forwarded upstream
 (`model_dump(exclude={"provider"})`), so it never leaks to the vendor.
 
-### Response body — `ChatCompletionResponse` (`core/schemas.py:25`)
+### Response body — `ChatCompletionResponse` (`core/schemas.py:51`)
 
 ```json
 {
@@ -75,7 +75,7 @@ When the model calls tools, `message.tool_calls` is present, `content` may be `n
 | `X-Cache` | `HIT` | `MISS` | Whether the semantic cache served it |
 | `X-Semantic-Similarity` | always | only if a comparison ran | Cosine similarity of the closest cached prompt, 4 decimal places |
 | `X-Provider` | no | yes | Which provider served the completion |
-| `X-Latency-Ms` | no | yes | Upstream response time, 1 decimal place |
+| `X-Latency-Ms` | no | yes, except streams | Upstream response time, 1 decimal place |
 
 `X-Provider` and `X-Latency-Ms` are absent on a cache hit because no provider was called.
 `X-Semantic-Similarity` is omitted on a miss when no comparison happened at all — an empty
@@ -87,7 +87,7 @@ prompt, a request that uses tools or content parts, or the cache disabled becaus
 | Code | When |
 |---|---|
 | 200 | Success, from cache or provider |
-| 400 | `stream: true`, or a parameter the Anthropic adapter cannot translate |
+| 400 | A parameter the Anthropic adapter cannot translate |
 | other 4xx | The provider rejected the request. Its status and error message are passed on |
 | 401 | Missing or malformed `Authorization` header |
 | 403 | Well-formed token that is not in `CLIENT_TOKENS` union `ADMIN_TOKENS` |
@@ -103,22 +103,36 @@ Rejected parameters and provider 4xx responses use the OpenAI error shape:
            "type": "unsupported_parameter", "param": "seed"}}
 ```
 
-### The streaming rejection
+### Streaming
 
-```json
-{
-  "error": {
-    "message": "Streaming is not supported in this version of SwitchBoard.",
-    "type": "unsupported_parameter",
-    "param": "stream"
-  }
-}
+`stream: true` returns `text/event-stream` in the OpenAI chunk format, for every provider:
+
+```
+data: {"id": "...", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": null}], ...}
+
+data: {"id": "...", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], ...}
+
+data: [DONE]
 ```
 
-Returned with HTTP 400. `stream: false` and omitting `stream` both behave normally. This
-replaced a silent downgrade in which the adapters forced `stream` back to `false` and the
-caller received one complete object with a 200 — an error is strictly better, because the
-caller learns the truth.
+With `stream_options: {"include_usage": true}`, one more chunk before `[DONE]` carries `usage`
+and an empty `choices` list.
+
+**`[DONE]` means the answer is complete.** A failure before the first chunk is an ordinary HTTP
+error, after the other keys have been tried. A failure after it cannot change the status code
+any more, so the stream ends with an error event and no `[DONE]`:
+
+```
+data: {"error": {"message": "The provider's stream failed before it finished: ...", "type": "upstream_error"}}
+```
+
+This covers dropped connections, errors the provider sends inside the stream, 120 seconds of
+silence, and a stream that ends without a `finish_reason`. OpenAI clients raise an exception
+for it. The gateway does not retry, because the client already holds part of an answer.
+
+Streams bypass the semantic cache, so `X-Cache` is always `MISS`. `X-Provider` is set;
+`X-Latency-Ms` is not, because the headers are sent before the total time is known. When the
+client disconnects, the request to the provider is closed.
 
 ---
 

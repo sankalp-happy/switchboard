@@ -15,11 +15,11 @@ durable part.
 | [Isolate the semantic cache per caller](#isolate-the-semantic-cache-per-caller) | Security | **P1** | M | [caching.md](caching.md) |
 | [Per-caller rate limiting](#per-caller-rate-limiting-on-v1chatcompletions) | Security | P2 | M | [auth.md](auth.md) |
 | [Replace the cache keyspace scan](#replace-the-semantic-cache-keyspace-scan-with-a-vector-index) | Performance | P2 | S then L | [caching.md](caching.md) |
-| [Raise adapter and gateway coverage](#raise-provider-adapter-and-gateway-coverage) | Testing | P2 | M | [development.md](development.md) |
-| [Verify the OpenAI contract](#verify-the-openai-compatibility-contract) | Testing | P2 | S done / L streaming | [api-reference.md](api-reference.md) |
+| [Raise gateway coverage](#raise-gateway-coverage) | Testing | P2 | S | [development.md](development.md) |
+| [Verify the OpenAI contract](#verify-the-openai-compatibility-contract) | Testing | P2 | S | [api-reference.md](api-reference.md) |
 | [Run the container as non-root](#run-the-gateway-container-as-a-non-root-user) | Infrastructure | P3 | S | [deployment.md](deployment.md) |
 
-Good first contributions: **raise adapter coverage** (well-scoped, no credentials needed,
+Good first contributions: **raise gateway coverage** (well-scoped, no credentials needed,
 obvious success criterion) and **step 1 of the keyspace scan** (`KEYS` to `SCAN`, two lines).
 
 ---
@@ -70,7 +70,7 @@ limit against.
 rather than callers: `core/key_manager.py` parses provider rate-limit headers into
 `rate_limit_remaining_tokens` / `rate_limit_remaining_requests`, and `core/database.py`
 maintains usage buckets queryable via `get_usage_stats(minutes=...)` with a background
-cleanup task at `gateway/main.py:104-115`. Redis is already a dependency and is the natural
+cleanup task at `gateway/main.py:109-120`. Redis is already a dependency and is the natural
 counter store.
 
 Open policy question: one global limit, or per-token limits configured alongside the token
@@ -96,8 +96,8 @@ plus O(cache size) numpy operations before the request can even be routed. `KEYS
 additionally blocks the whole Redis server for the duration of the scan, so one slow lookup
 degrades every other caller. Cost grows silently as the cache fills.
 
-**Context:** `cache/redis_client.py:75-100`, and the existing comment at `:73-74` already
-flags it as an MVP shortcut. Entries are written at `:135` with a 1h TTL, so the keyspace
+**Context:** `get_cached_response` in `cache/redis_client.py`, where a comment already
+flags it as an MVP shortcut. Entries are written with a 1h TTL, so the keyspace
 grows with every unique prompt.
 
 Note the security link: before the auth PR this was also a DoS amplification vector — an
@@ -122,62 +122,40 @@ if both are planned, design the key scheme once.
 
 ## Testing
 
-### Raise provider adapter and gateway coverage
+### Raise gateway coverage
 
-**What:** Add tests for the three provider adapters and the completions endpoint.
+**What:** Add tests for what is still uncovered in `gateway/main.py`.
 
-**Why:** Coverage is uneven in exactly the wrong place. `gateway/auth.py` is at 100% and
-`core/` sits between 82% and 100%, but `providers/anthropic_provider.py` is at 24%,
-`providers/google_provider.py` and `providers/groq_provider.py` are at 30%, and
-`gateway/main.py` is at 47%. Overall 68%. The untested surface is the provider error and
-retry handling that automatic failover depends on — the reliability claim the README leads
-with rests on the three least-tested files in the repo.
+**Why:** It is the thinnest file at 70%, against 88% overall and at least 90% for every
+provider adapter. The uncovered part is mostly the startup flow: the Redis probe, the
+active-keys gauge and the two background tasks. A failure there shows up only on a running
+deployment.
 
-**Context:** Measured with `pytest --cov` on 2026-08-22 at commit 2cd90b0. The adapters all
-talk to their upstreams over `httpx`, so `httpx.MockTransport` gives real code-path coverage
-without mocking the adapters themselves — `tests/test_token_exhaustion.py` is a worked
-example of that pattern, and `tests/test_provider_routing.py` shows how to patch a class in
-the router registry.
-
-Start with the missing-key guards in each adapter (`providers/groq_provider.py:75`,
-`providers/google_provider.py:84`, `providers/anthropic_provider.py:106`) and the
-429/401/5xx handling in `routing/router.py:126-145`.
-
-Worth covering while you are in there, because it is untested and non-obvious: the Anthropic
-adapter's `_build_payload` translation — the system-message hoist, the hardcoded
-`max_tokens: 1024`, and the fact that only the first content block of the response is read.
+**Context:** Measured with `pytest --cov` on 2026-12-27. The `clean_db` fixture in
+`tests/conftest.py` never runs the app's lifespan, which is why none of it is reached. The
+adapters are covered through the `mock_upstream` fixture, which is the pattern to copy for
+anything that calls a provider.
 
 Good first contribution: well-scoped, no credentials needed, obvious success criterion.
 
-**Effort:** M
+**Effort:** S
 **Priority:** P2
 **Depends on:** None
 
 ### Verify the OpenAI compatibility contract
 
-**What:** Test `/v1/chat/completions` against what an OpenAI client actually expects.
+**What:** Run the official OpenAI SDK, and one coding agent, against the gateway with a real
+key for each provider.
 
-**Why:** "OpenAI-Compatible API" is the first bullet in the README and the strongest
-adoption claim the project makes, and nothing verifies it. Nothing covers streaming, tool or
-function calls, error-payload shape, the full `usage` object, or what happens when a client
-sends a parameter the gateway does not model — and `core/config.py` sets `extra = "allow"`
-on settings, while `ChatCompletionRequest` silently drops unmodelled fields.
+**Why:** Tools, content parts, streaming and error shapes are implemented and tested, but only
+against a mocked network. "OpenAI-Compatible API" is the first bullet in the README, and the
+mocks encode our reading of each vendor's documentation, not the vendor's behaviour.
 
-One concrete gap was already known: `core/schemas.py:12` accepted `stream`, but the provider
-adapters forced it to `False`, so a client requesting a stream got a complete response and no
-error — a silent contract violation. (Fixed on `main`, unreleased: `stream: true` now returns
-HTTP 400 in the OpenAI error shape; see `tests/test_stream_rejection.py` and
-[api-reference.md](api-reference.md).)
+**Context:** Least certain, because the vendors do not document it: how Groq and Google report
+an error in the middle of a stream, and where they put usage. `providers/openai_compat.py`
+accepts every form we know of. Write these as `integration` tests so they stay opt-in.
 
-**Context:** The README's Limitations section now scopes the claim honestly, so this is not
-urgent, but the gap between "works with the OpenAI SDK" and "implements the OpenAI API" is
-where adopter trust is lost.
-
-Next increment: decide whether streaming is worth implementing — it needs SSE handling in
-every adapter plus a pass-through path that skips the cache entirely, since there is no
-complete response object to embed or store until the stream ends.
-
-**Effort:** S (done) / L (implement streaming)
+**Effort:** S
 **Priority:** P2
 **Depends on:** None
 

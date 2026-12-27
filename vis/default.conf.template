@@ -12,6 +12,8 @@ server {
     # Reverse-proxy all API calls to the gateway (Docker-internal)
     location /v1/ {
         proxy_pass ${API_URL}/v1/;
+        # Longer than the gateway's own 120s limit on a silent provider (default is 60s)
+        proxy_read_timeout 150s;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         # Expose cache/routing headers to the browser

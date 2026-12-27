@@ -15,7 +15,7 @@ A completion request passes through five layers, in this order:
 POST /v1/chat/completions
    │
    ├─ 1. auth          gateway/auth.py      require_client  → 401 / 403
-   ├─ 2. validation    gateway/main.py      stream: true    → 400
+   ├─ 2. validation    gateway/main.py      parse body      → 422
    ├─ 3. cache         cache/redis_client.py  embed + cosine scan → HIT, return
    ├─ 4. router        routing/router.py    pick key, failover on 429/401/5xx
    └─ 5. provider      providers/*.py       HTTP call to the vendor

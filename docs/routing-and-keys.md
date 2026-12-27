@@ -51,7 +51,7 @@ regardless of exhaustion state. The router uses it to bound its retry loop.
 
 ## The failover state machine
 
-`routing/router.py:50-164`, `Router.route_request`.
+`Router` in `routing/router.py`, `Router.route_request`.
 
 ### Provider resolution
 
@@ -59,7 +59,7 @@ The provider is `request.provider` if present, otherwise the router's own defaul
 `SWITCHBOARD_PROVIDER` (or `"groq"`). An unknown name raises `ValueError` — checked both in
 `__init__` and again per request, because a per-request `provider` bypasses the constructor.
 
-The registry is a plain dict at `routing/router.py:34`:
+The registry is a plain dict at `routing/router.py:39`:
 
 ```python
 {"groq": GroqProvider, "google": GoogleProvider, "anthropic": AnthropicProvider}
@@ -113,6 +113,21 @@ for each key (best first, then the others by id)
    v
 all keys tried --> raise "All API keys exhausted" --> 502
 ```
+
+### Streaming
+
+`stream_request` runs the same loop with the same per-outcome behaviour, but only until the
+first chunk is yielded. From then on the client holds part of an answer, so nothing is retried:
+
+| Outcome after the first chunk | Action | Metric status label |
+|---|---|---|
+| Every choice got a `finish_reason` and the stream ended | Done | `success` |
+| Connection error, error event, or the end without a `finish_reason` | Raise; the client sees an error event | `error` |
+| Client disconnected (at any time) | Close the upstream request | `cancelled` |
+
+Rate limits are updated when the first chunk arrives. Metrics and usage are recorded once, when
+the stream ends, however it ends. An interrupted stream counts the tokens the provider had
+reported by then: with Anthropic that includes the prompt, with Groq and Google usually nothing.
 
 ### On success
 

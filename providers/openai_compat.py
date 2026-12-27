@@ -1,5 +1,7 @@
 import time
 import httpx
+from contextlib import aclosing
+from typing import AsyncIterator
 
 from providers.base import LLMProvider, TIMEOUT, rate_limit_headers
 from core.schemas import ChatCompletionRequest, ChatCompletionResponse, ProviderResult
@@ -55,6 +57,19 @@ class OpenAICompatProvider(LLMProvider):
             latency_ms=latency_ms,
             rate_limit_headers=rate_limit_headers(response),
         )
+
+    async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[dict]:
+        payload = request.model_dump(exclude_unset=True, exclude={"provider"})
+        # Always ask for usage: per-key accounting needs it even if the caller does not.
+        payload["stream_options"] = {**(request.stream_options or {}), "include_usage": True}
+        async with aclosing(self._events(payload)) as events:
+            async for chunk in events:
+                # Groq can report usage, or why it stopped early, in a field of its own.
+                groq = chunk.get("x_groq") or {}
+                if groq.get("error"):
+                    raise RuntimeError(f"Provider sent an error mid-stream: {groq['error']}")
+                chunk["usage"] = chunk.get("usage") or groq.get("usage")
+                yield chunk
 
     async def health_check(self) -> bool:
         return bool(self.api_key)
