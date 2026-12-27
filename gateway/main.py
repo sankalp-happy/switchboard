@@ -18,7 +18,9 @@ from core.metrics import ACTIVE_KEYS
 # Before the imports below, because the cache already logs while it is imported.
 setup_logging(settings.LOG_FORMAT)
 
-from gateway import admin_analytics, admin_cache, admin_clients, admin_routing, messages, models  # noqa: E402
+from gateway import (  # noqa: E402
+    admin_analytics, admin_cache, admin_clients, admin_routing, messages, models, responses
+)
 from gateway.admin import admin_router  # noqa: E402
 from gateway.auth import require_admin  # noqa: E402
 from gateway.completions import cache, completions_router, router  # noqa: E402
@@ -143,7 +145,7 @@ app = FastAPI(
 # a wildcard together with credentials.
 
 app.include_router(admin_router)
-for module in (admin_clients, admin_routing, admin_cache, admin_analytics, messages, models):
+for module in (admin_clients, admin_routing, admin_cache, admin_analytics, messages, models, responses):
     app.include_router(module.router)
 
 
