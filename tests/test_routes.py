@@ -439,3 +439,36 @@ async def test_googles_400_for_a_bad_key_moves_to_the_next_key(
     assert response.status_code == status
     [key] = [k for k in await key_manager.list_keys() if k["id"] == first]
     assert bool(key["is_enabled"]) is still_enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("losses, status", [(1, 200), (2, 502)])
+async def test_a_lost_connection_is_retried_once_with_the_same_key(
+    client_scope_client, providers, losses, status
+):
+    await _keys("groq")
+    left = [httpx.RemoteProtocolError("Server disconnected")] * losses
+
+    def reply(request):
+        if left:
+            raise left.pop()
+        return _answer(request)
+
+    providers["groq"] = reply
+    assert (await _chat(client_scope_client, "groq/llama")).status_code == status
+    assert len(providers.calls) == 2
+    assert breakers["groq"].failures == losses - 1
+
+
+@pytest.mark.asyncio
+async def test_a_target_that_said_retry_later_is_left_alone(admin_client, providers):
+    await _keys("groq", "google")
+    await _route(admin_client, GROQ, GOOGLE)
+    providers["groq"] = httpx.Response(429, headers={"Retry-After": "30"})
+    for _ in range(3):
+        assert (await _chat(admin_client)).headers["X-Provider"] == "google"
+    assert Counter(name for name, _ in providers.calls) == {"groq": 1, "google": 3}
+
+    providers["google"] = httpx.Response(503)  # with nothing else left it is tried after all
+    assert (await _chat(admin_client)).status_code == 429
+    assert providers.calls[-1][0] == "groq"

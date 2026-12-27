@@ -25,7 +25,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.request_log import redact
-from core.schemas import ChatCompletionRequest
+from core.schemas import ChatCompletionRequest, ChatCompletionResponse
 from gateway import limits
 from gateway.auth import Caller, require_client
 from gateway.completions import ChunkStream, EventStreamResponse, complete
@@ -577,6 +577,12 @@ def _call(
     return call
 
 
+def _render(response: ChatCompletionResponse) -> bytes:
+    """What the caller gets: Anthropic's own bytes, or another provider's answer translated."""
+    native = (response.model_extra or {}).get("native")
+    return native or json.dumps(_response_body(response)).encode()
+
+
 @router.post("/v1/messages")
 async def create_message(
     body: MessagesRequest, http_request: Request, caller: Caller = Depends(require_client)
@@ -591,7 +597,7 @@ async def create_message(
             model=body.model, provider=body.provider, stream=body.stream, messages=[])
     limits.check_steering(caller, body.model_extra or {})
     call = _call(*await _native_request(http_request), unsupported)
-    result = await complete(request, caller, http_request, "/v1/messages", call)
+    result = await complete(request, caller, http_request, "/v1/messages", call, _render)
 
     request_id = result.headers["request-id"] = result.headers["X-Request-ID"]
     native = result.headers.get("X-Provider") == "anthropic"
@@ -599,14 +605,7 @@ async def create_message(
         events = (_native_events(result.stream, request_id) if native
                   else _events(result.stream, body.model, request_id))
         return EventStreamResponse(events, result)
-    if native:
-        return Response(result.response.native, headers=result.headers,
-                        media_type="application/json")
-    try:
-        return JSONResponse(_response_body(result.response), headers=result.headers)
-    except GatewayError as e:
-        e.headers |= result.headers
-        raise
+    return Response(result.body, headers=result.headers, media_type="application/json")
 
 
 COUNT_TIMEOUT = 10.0

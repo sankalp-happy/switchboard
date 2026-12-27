@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS model_prices (
     PRIMARY KEY (provider, model)
 );
 
--- One row per request. Never holds prompt or response text.
+-- One row per request that was well-formed and had a valid token. Never holds prompt or response text.
 CREATE TABLE IF NOT EXISTS request_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL,                     -- UTC, 2026-01-31T12:00:00.000Z

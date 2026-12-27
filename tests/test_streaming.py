@@ -232,9 +232,9 @@ async def test_what_follows_done_does_not_matter(client_scope_client, serve, end
 @pytest.mark.parametrize("failure", [
     httpx.Response(503),
     Upstream({"error": {"message": "overloaded"}}),
-    Upstream(httpx.ReadError("reset")),
+    Upstream(httpx.ReadTimeout("silent")),
     Upstream(),
-], ids=["http_503", "error_event", "connection_reset", "empty_stream"])
+], ids=["http_503", "error_event", "timeout", "empty_stream"])
 async def test_fails_over_before_the_first_chunk(client_scope_client, serve, failure):
     await key_manager.add_key("groq", "key-a")
     await key_manager.add_key("groq", "key-b")

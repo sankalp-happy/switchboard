@@ -11,6 +11,7 @@ import logging
 import time
 from contextlib import aclosing
 from functools import partial
+from itertools import chain
 from random import choices
 from typing import Any, AsyncIterator, Callable
 
@@ -38,6 +39,8 @@ from providers.anthropic_provider import AnthropicProvider
 from routing.breaker import breakers
 
 logger = logging.getLogger("switchboard.router")
+
+CONNECTION_LOST = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 
 # The rest come from the database; see POST /admin/providers.
 BUILT_IN_PROVIDERS = {
@@ -129,14 +132,15 @@ class Router:
         """
         Yield what `call` yields for the first key and target that work.
 
-        A target whose circuit breaker is open is put off, not dropped: if no other target
-        answers, it is tried after all.
+        A target whose circuit breaker is open, or whose keys are all used up, is put off, not
+        dropped: if no other target answers, it is tried after all.
         """
         trace = trace if trace is not None else RouteTrace()
         targets = await self._targets(request)
         errors: list[Exception] = []
         previous = None  # the target of the last upstream call
         put_off: list = []
+        resent = set()  # keys
 
         for last_resort, queue in ((False, [(t, None, False) for t in targets]), (True, put_off)):
             for target, keys, called in queue:
@@ -148,13 +152,17 @@ class Router:
                     continue
                 if keys is None:
                     keys = await key_manager.get_keys(provider_name)
+                # ponytail: quota is known per key, not per model, so this also puts off another
+                # model of the same provider. Track both if providers' per-model limits matter.
+                wait = not last_resort and len(targets) > 1 and await key_manager.used_up(
+                    provider_name)
                 breaker = breakers[provider_name]
                 attempt_request = request.model_copy(
                     update={"provider": provider_name, "model": model}
                 )
 
                 # Asked before every call, so an outage noticed on one key spares the others.
-                while last_resort or breaker.allows():
+                while last_resort or (breaker.allows() and not wait):
                     api_key, key_id = next(keys, (None, None))
                     if key_id is None:
                         if not called:
@@ -169,7 +177,7 @@ class Router:
                             from_provider=(previous or targets[0])[0], to_provider=provider_name
                         ).inc()
                         logger.info(f"Falling back to {provider_name}/{model}")
-                    elif previous:
+                    elif previous and key_id != trace.key_id:
                         KEY_SWITCHES.inc()
                         logger.info(f"Switched to key id={key_id}")
                     previous = target
@@ -192,6 +200,12 @@ class Router:
                         except Exception as e:
                             if started:
                                 raise
+                            if isinstance(e, CONNECTION_LOST) and key_id not in resent:
+                                # Most likely a pooled connection that the provider closed just
+                                # as it was used again, which says nothing about its health.
+                                resent.add(key_id)
+                                keys = chain([(api_key, key_id)], keys)
+                                continue
                             errors.append(e)
                             if isinstance(e, UnsupportedParameterError):
                                 trace.attempts -= 1  # refused by the adapter, never sent

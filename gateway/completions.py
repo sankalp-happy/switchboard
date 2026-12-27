@@ -270,23 +270,27 @@ class Completion:
     headers: dict[str, str] = field(default_factory=dict)
     response: ChatCompletionResponse | None = None
     stream: ChunkStream | None = None
+    body: Any = None  # `response` as complete()'s `render` made it
 
 
 async def complete(
     request: ChatCompletionRequest, caller: Caller, http_request: Request, endpoint: str,
     call: Callable[..., AsyncIterator[Any]] | None = None,
+    render: Callable[[ChatCompletionResponse], Any] | None = None,
 ) -> Completion:
     """
     Answer a chat request, or raise GatewayError. See the module docstring.
 
     `call` stands in for Router.generate or Router.stream, as in Router.route_request. What it
-    makes of provider 'anthropic' is never cached: see gateway/messages.py.
+    makes of provider 'anthropic' is never cached: see gateway/messages.py. `render` translates
+    a response for the endpoint; done here, so that an answer it cannot use is logged as failed.
     """
     log = RequestLog(request, caller, endpoint, http_request.headers.get("x-request-id"))
     result = None
     try:
         result = await _complete(request, caller, http_request, log, call)
         if result.response:
+            result.body = render(result.response) if render else None
             log.status = "success"
         result.headers["X-Request-ID"] = log.request_id
         return result

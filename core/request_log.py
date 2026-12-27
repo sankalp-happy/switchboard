@@ -1,4 +1,4 @@
-"""The request log: one row per /v1 request, never with prompt or response text."""
+"""The request log: one row per request that reached the pipeline, never with prompt or response text."""
 
 import logging
 import re

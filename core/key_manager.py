@@ -120,6 +120,11 @@ class KeyManager:
     """Singleton-style manager — instantiate once at startup."""
 
     MIN_TOKENS_THRESHOLD = 100  # consider a key "exhausted" below this
+    # In SQL. An unknown quota is not a used-up one.
+    _USED_UP = (
+        f"(COALESCE(rate_limit_remaining_tokens <= {MIN_TOKENS_THRESHOLD}, 0) "
+        "OR COALESCE(rate_limit_remaining_requests <= 0, 0))"
+    )
 
     # ---- key CRUD ----
 
@@ -189,19 +194,29 @@ class KeyManager:
         """
         db = await get_db()
         cursor = await db.execute(
-            """
+            f"""
             SELECT id, api_key_encrypted, rate_limit_remaining_tokens AS remaining
             FROM api_keys
             WHERE provider = ? AND is_enabled = 1
             ORDER BY
-              CASE WHEN remaining IS NULL THEN 0 WHEN remaining > ? THEN 1 ELSE 2 END,
-              CASE WHEN remaining > ? THEN remaining END DESC,
+              CASE WHEN {self._USED_UP} THEN 2 WHEN remaining IS NULL THEN 0 ELSE 1 END,
+              CASE WHEN NOT {self._USED_UP} THEN remaining END DESC,
               rate_limit_resets_at ASC NULLS LAST,
               id
             """,
-            (provider.lower(), self.MIN_TOKENS_THRESHOLD, self.MIN_TOKENS_THRESHOLD),
+            (provider.lower(),),
         )
         return self._decrypted(await cursor.fetchall())
+
+    async def used_up(self, provider: str) -> bool:
+        """True if there are enabled keys, but none can be expected to work before its reset."""
+        db = await get_db()
+        cursor = await db.execute(
+            f"SELECT MIN({self._USED_UP} AND COALESCE(rate_limit_resets_at > ?, 0)) "
+            "FROM api_keys WHERE provider = ? AND is_enabled = 1",
+            (datetime.now(timezone.utc).isoformat(), provider.lower()),
+        )
+        return bool((await cursor.fetchone())[0])
 
     @staticmethod
     def _decrypted(rows) -> Iterator[Tuple[str, int]]:
@@ -230,6 +245,9 @@ class KeyManager:
             vals.append(val)
         # Compute absolute reset time from the reset duration headers
         reset_dur = parsed.get("rate_limit_reset_tokens") or parsed.get("rate_limit_reset_requests")
+        if parsed.get("rate_limit_remaining_requests") == 0:
+            # The key has to wait for this one, however soon its tokens are back.
+            reset_dur = parsed.get("rate_limit_reset_requests") or reset_dur
         if reset_dur:
             sets.append("rate_limit_resets_at = ?")
             vals.append(_seconds_from_now(parse_duration_to_seconds(reset_dur)))

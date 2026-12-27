@@ -279,3 +279,19 @@ async def test_update_rate_limits(km):
     assert row["rate_limit_remaining_tokens"] == 4500
     assert row["rate_limit_remaining_requests"] == 22
     assert row["last_used_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_key_without_requests_left_is_used_up(km):
+    spent, healthy = await km.add_key("groq", "a"), await km.add_key("groq", "b")
+    await km.update_rate_limits(spent, {
+        "x-ratelimit-remaining-tokens": "9000", "x-ratelimit-reset-tokens": "1s",
+        "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "2h"})
+    await km.update_rate_limits(healthy, {
+        "x-ratelimit-remaining-tokens": "500", "x-ratelimit-remaining-requests": "5"})
+    assert [key_id for _, key_id in await km.get_keys("groq")] == [healthy, spent]
+    assert _seconds_until((await _row(spent))["rate_limit_resets_at"]) == pytest.approx(7200, abs=3)
+    assert not await km.used_up("groq")
+    await km.toggle_key(healthy, enabled=False)
+    assert await km.used_up("groq")
+    assert not await km.used_up("nobody")

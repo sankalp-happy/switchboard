@@ -198,3 +198,15 @@ async def test_native_claude_streams_are_counted_and_cannot_be_steered(admin, mo
     db = await get_db()
     [row] = await (await db.execute("SELECT * FROM request_log")).fetchall()
     assert (row["prompt_tokens"], row["completion_tokens"], row["usage_estimated"]) == (7, 100, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_cannot_be_translated_is_logged_as_failed(admin, mock_upstream):  # noqa: F811
+    call = {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{bad"}}
+    mock_upstream(lambda _: httpx.Response(200, json={
+        "choices": [{"message": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}))
+    body = {"model": "groq/llama", "max_tokens": 9, "messages": CHAT["messages"]}
+    assert (await admin.post("/v1/messages", json=body)).status_code == 502
+    db = await get_db()
+    [row] = await (await db.execute("SELECT * FROM request_log")).fetchall()
+    assert (row["status"], row["http_status"]) == ("error", 502)
