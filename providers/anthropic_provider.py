@@ -9,6 +9,8 @@ import time
 from contextlib import aclosing
 from typing import Any, AsyncIterator, List
 
+import httpx
+
 from core import http
 from providers.base import (
     LLMProvider,
@@ -149,9 +151,20 @@ def _usage(data: dict) -> Usage:
         for field in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     )
     completion = data.get("output_tokens") or 0
+    read = data.get("cache_read_input_tokens") or 0
+    written = data.get("cache_creation_input_tokens") or 0
+    # OpenAI has no field for writes, but they cost more than other input.
+    details = {"cached_tokens": read, "cache_write_tokens": written}
     return Usage(
-        prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion
+        prompt_tokens=prompt, completion_tokens=completion, total_tokens=prompt + completion,
+        **({"prompt_tokens_details": details} if read or written else {}),
     )
+
+
+def _merge_usage(usage: dict, event: dict) -> dict:
+    """Counts in a stream are cumulative, not increments; null means not reported here."""
+    counts = (event.get("message") or event).get("usage") or {}
+    return usage | {k: v for k, v in counts.items() if v is not None}
 
 
 class AnthropicProvider(LLMProvider):
@@ -166,12 +179,15 @@ class AnthropicProvider(LLMProvider):
             "content-type": "application/json",
         }
 
-    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
-        payload = self._build_payload(request)
+    async def _post(self, payload: dict) -> tuple[httpx.Response, float]:
+        """Returns (response, latency in ms)."""
         start = time.time()
         response = await http.client().post(self.base_url, headers=self.headers, json=payload)
         response.raise_for_status()
-        latency_ms = (time.time() - start) * 1000
+        return response, (time.time() - start) * 1000
+
+    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
+        response, latency_ms = await self._post(self._build_payload(request))
         data = response.json()
 
         # Thinking blocks have no OpenAI equivalent and are left out.
@@ -234,7 +250,7 @@ class AnthropicProvider(LLMProvider):
                 if kind == "message_start":
                     message = event["message"]
                     base |= {"id": message["id"], "model": message["model"]}
-                    usage = message.get("usage") or {}
+                    usage = _merge_usage(usage, event)
                     yield chunk({"role": "assistant", "content": ""})
 
                 elif kind == "content_block_start" and event["content_block"]["type"] == "tool_use":
@@ -261,9 +277,7 @@ class AnthropicProvider(LLMProvider):
                     yield tool_delta({"function": {"arguments": "{}"}})
 
                 elif kind == "message_delta":
-                    # Cumulative counts, not increments; null means not reported here.
-                    counts = event.get("usage") or {}
-                    usage |= {k: v for k, v in counts.items() if v is not None}
+                    usage = _merge_usage(usage, event)
                     if stop_reason := event["delta"].get("stop_reason"):
                         yield chunk({}, FINISH_REASONS.get(stop_reason, stop_reason))
 
@@ -358,3 +372,55 @@ class AnthropicProvider(LLMProvider):
             elif blocks:
                 messages.append({"role": role, "content": blocks})
         return system, messages
+
+
+class NativeAnthropicProvider(AnthropicProvider):
+    """
+    Sends a Messages API request as the caller wrote it, except for `model`.
+
+    What it returns has the OpenAI shape only as far as the router reads it: usage, and whether
+    the answer is finished. Anthropic's own JSON is in `native`, for gateway/messages.py.
+    """
+
+    def __init__(self, api_key: str, body: dict, headers: dict):
+        super().__init__(api_key)
+        self.body = body
+        self.headers = {**self.headers, **headers}
+
+    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
+        response, latency_ms = await self._post({**self.body, "model": request.model})
+        data = response.json()
+        return ProviderResult(
+            response=ChatCompletionResponse(
+                id=data.get("id") or "", created=int(time.time()), model=request.model,
+                choices=[], usage=_usage(data.get("usage") or {}), native=response.content,
+            ),
+            provider="anthropic",
+            latency_ms=latency_ms,
+            rate_limit_headers=rate_limit_headers(response),
+        )
+
+    async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[dict]:
+        usage: dict = {}
+        payload = {**self.body, "model": request.model}
+        async with aclosing(self._events(payload)) as events:
+            async for event in events:
+                usage = _merge_usage(usage, event)
+                # Not at the stop_reason: a stream cut off after it lacks its last events.
+                finished = "stop" if event.get("type") == "message_stop" else None
+                yield {
+                    "choices": [{"index": 0, "finish_reason": finished}],
+                    "usage": _usage(usage).model_dump(),
+                    "native": event,
+                }
+
+    async def count_tokens(self, model: str) -> dict:
+        response = await http.client().post(
+            f"{self.base_url}/count_tokens", headers=self.headers, json={**self.body, "model": model}
+        )
+        if response.status_code == 429 or response.status_code >= 500:
+            # This endpoint has rate limits of its own, so neither the key nor the provider may
+            # be marked as unusable for messages. Not an HTTPStatusError, which would do that.
+            raise RuntimeError(f"count_tokens answered {response.status_code}")
+        response.raise_for_status()
+        return response.json()

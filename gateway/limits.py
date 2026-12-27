@@ -58,7 +58,8 @@ _held: dict[str, list[tuple[int, float]]] = {}
 REPLY_ESTIMATE = 1000
 
 # Fields that make a provider use another model or a dearer tier than the one checked here.
-STEERING_FIELDS = ("models", "route", "service_tier")
+STEERING_FIELDS = ("models", "route", "service_tier", "speed")
+STANDARD_TIERS = ("auto", "default", "flex", "standard_only")
 
 
 def _sweep(now: float) -> None:
@@ -82,6 +83,19 @@ def model_allowed(caller: Caller, provider: str | None, model: str) -> bool:
         fnmatchcase(f"{provider}/{model}" if provider and "/" in entry else model, entry)
         for entry in caller.allowed_models
     )
+
+
+def check_steering(caller: Caller, fields: dict) -> None:
+    """`fields` are the parameters of a request that the gateway passes on without reading."""
+    if caller.budget_usd is None and not caller.allowed_models:
+        return
+    for name in STEERING_FIELDS:
+        value = fields.get(name)
+        if value and not (name == "service_tier" and value in STANDARD_TIERS):
+            raise GatewayError(
+                400, f"'{name}' cannot be used with a token that has a budget or a list of "
+                "allowed models.", "invalid_request_error", param=name,
+            )
 
 
 def estimate_tokens(text_bytes: int) -> int:
@@ -113,16 +127,8 @@ async def check(
             "invalid_request_error", param="model", code="model_not_allowed",
         )
 
+    check_steering(caller, request.model_extra or {})
     has_budget = caller.budget_usd is not None and caller.client_key_id is not None
-    if has_budget or caller.allowed_models:
-        for name in STEERING_FIELDS:
-            value = (request.model_extra or {}).get(name)
-            if value and not (name == "service_tier" and value in ("auto", "default", "flex")):
-                raise GatewayError(
-                    400, f"'{name}' cannot be used with a token that has a budget or a list of "
-                    "allowed models.", "invalid_request_error", param=name,
-                )
-
     tokens = usd = 0
     if has_budget or caller.tpm_limit is not None:
         prompt = prompt_estimate(request)

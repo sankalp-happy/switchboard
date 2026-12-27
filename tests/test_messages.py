@@ -13,7 +13,7 @@ from core.key_manager import key_manager
 from gateway import completions, limits
 from gateway.errors import GatewayError
 from tests.conftest import TEST_ADMIN_TOKEN, TEST_CLIENT_TOKEN
-from tests.test_streaming import ANTHROPIC_START, USAGE, Upstream, _chunk, serve  # noqa: F401
+from tests.test_streaming import USAGE, Upstream, _chunk, serve  # noqa: F401
 
 HI = [{"role": "user", "content": "hi"}]
 BODY = {"model": "m", "max_tokens": 100, "messages": HI}
@@ -163,21 +163,6 @@ async def test_unfinished_answers(client_scope_client, serve, finish, arguments,
     assert response.json()["content"] == [{"type": "text", "text": "part"}]
 
 
-@pytest.mark.asyncio
-async def test_anthropic_behind_the_endpoint(client_scope_client, serve):  # noqa: F811
-    await key_manager.add_key("anthropic", "k")
-    requests = serve(httpx.Response(200, json={
-        "id": "msg_1", "model": "claude-x", "stop_reason": "tool_use",
-        "content": [{"type": "tool_use", "id": "t1", "name": "weather", "input": {"a": 1}}],
-        "usage": {"input_tokens": 4, "output_tokens": 2}}))
-    response = await client_scope_client.post(
-        "/v1/messages", json={**BODY, "provider": "anthropic", "system": "S", "tools": [TOOL]})
-    sent = json.loads(requests[0].content)
-    assert sent["system"] == [{"type": "text", "text": "S"}]
-    assert sent["tools"] == [TOOL]
-    assert response.json()["content"] == [
-        {"type": "tool_use", "id": "t1", "name": "weather", "input": {"a": 1}}]
-
 
 # --- errors -------------------------------------------------------------------
 
@@ -325,23 +310,6 @@ async def test_parallel_tool_calls_become_separate_blocks(client_scope_client, s
     assert not is_open
     assert events[-2]["delta"]["stop_reason"] == "tool_use"
     assert events[-1]["type"] == "message_stop"
-
-
-@pytest.mark.asyncio
-async def test_anthropic_stream_survives_both_translations(client_scope_client, serve):  # noqa: F811
-    _, events = await _stream(client_scope_client, serve, Upstream(
-        ANTHROPIC_START,
-        {"type": "content_block_start", "index": 0,
-         "content_block": {"type": "tool_use", "id": "t1", "name": "weather", "input": {}}},
-        {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "input_json_delta", "partial_json": '{"a":1}'}},
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "tool_use"},
-         "usage": {"output_tokens": 15}},
-        {"type": "message_stop"}, done=False), provider="anthropic")
-    assert _assemble(events) == ([("t1", "weather", '{"a":1}')], False)
-    assert events[0]["message"]["model"] == "claude-x"
-    assert events[-2]["usage"]["input_tokens"] == 25
 
 
 @pytest.mark.asyncio

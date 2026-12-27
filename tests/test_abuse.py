@@ -14,6 +14,7 @@ from gateway.auth import Caller
 from gateway.completions import ChunkStream, RequestLog
 from gateway.errors import GatewayError
 from gateway.main import MAX_BODY_BYTES, app
+from tests.conftest import _client
 from tests.test_clients import CHAT, _chat, _create, _request, admin, clock  # noqa: F401
 
 
@@ -111,6 +112,7 @@ async def test_a_budget_covers_only_models_with_a_price(admin):  # noqa: F811
 @pytest.mark.parametrize("field, value, allowed", [
     ("models", ["other"], False), ("route", "fallback", False),
     ("service_tier", "priority", False), ("service_tier", "auto", True), ("models", None, True),
+    ("speed", "fast", False),
 ])
 async def test_restricted_tokens_cannot_steer_the_provider(clock, field, value, allowed):  # noqa: F811
     request = _request().model_copy(update={field: value})
@@ -176,3 +178,23 @@ def test_text_of_every_kind_is_counted():
     stream._add({"choices": [{"delta": {"role": "assistant", "reasoning": "abc", "tool_calls": [
         {"index": 0, "id": "skipped", "type": "function", "function": {"arguments": "é"}}]}}]})
     assert log.received_bytes == 5
+
+
+@pytest.mark.asyncio
+async def test_native_claude_streams_are_counted_and_cannot_be_steered(admin, mock_upstream):  # noqa: F811
+    events = [
+        {"type": "message_start", "message": {"usage": {"input_tokens": 7, "output_tokens": 1}}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "a" * 400}},
+    ]  # and then nothing: the connection drops
+    mock_upstream(lambda _: httpx.Response(200, text="".join(
+        f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)))
+    await admin.post("/admin/keys", json={"provider": "anthropic", "api_key": "sk-ant"})
+    await pricing.set_price("anthropic", "claude-x", 1, 1)
+    client = await _create(admin, budget_usd=1.0)
+    body = {"model": "anthropic/claude-x", "max_tokens": 9, "messages": CHAT["messages"]}
+    async with _client({"x-api-key": client["token"]}) as c:
+        assert "error" in (await c.post("/v1/messages", json={**body, "stream": True})).text
+        assert (await c.post("/v1/messages", json={**body, "speed": "fast"})).status_code == 400
+    db = await get_db()
+    [row] = await (await db.execute("SELECT * FROM request_log")).fetchall()
+    assert (row["prompt_tokens"], row["completion_tokens"], row["usage_estimated"]) == (7, 100, 1)

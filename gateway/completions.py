@@ -15,7 +15,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import anyio
 import httpx
@@ -84,12 +84,16 @@ class RequestLog:
         prompt = usage.get("prompt_tokens") or 0
         completion = usage.get("completion_tokens") or 0
         estimated = False
-        if self.received_bytes and self.cache != "HIT" and not (prompt and completion):
-            # Usage comes last in a stream. Without this, hanging up before it would be a way
-            # to read answers that no budget or limit ever counts.
+        cut_off = self.status != "success"
+        if self.received_bytes and self.cache != "HIT" and (cut_off or not (prompt and completion)):
+            # The final usage comes last in a stream. Without this, hanging up before it would
+            # be a way to read answers that no budget or limit ever counts.
             estimated = True
             prompt = prompt or limits.prompt_estimate(self._request)
-            completion = completion or limits.estimate_tokens(self.received_bytes)
+            if cut_off or not completion:
+                completion = max(completion, limits.estimate_tokens(self.received_bytes))
+        details = usage.get("prompt_tokens_details")
+        details = details if isinstance(details, dict) else {}
         if self.cache != "HIT":
             limits.settle(self.caller, prompt + completion)
         # Shielded: when a client disconnects this runs inside a scope that is already
@@ -111,6 +115,8 @@ class RequestLog:
                 stream=self.stream,
                 cache=self.cache,
                 prompt_tokens=prompt,
+                cached_tokens=details.get("cached_tokens") or 0,
+                cache_write_tokens=details.get("cache_write_tokens") or 0,
                 completion_tokens=completion,
                 usage_estimated=estimated,
                 latency_ms=self.elapsed_ms(),
@@ -148,7 +154,7 @@ class ChunkStream:
 
     def _add(self, chunk: dict) -> None:
         self._answer.add(chunk)
-        self._log.received_bytes += sum(
+        self._log.received_bytes += _text_bytes((chunk.get("native") or {}).get("delta")) + sum(
             _text_bytes(choice.get("delta")) for choice in chunk.get("choices") or ()
         )
 
@@ -172,7 +178,8 @@ def _text_bytes(value) -> int:
     if isinstance(value, str):
         return len(value.encode("utf-8", "replace"))
     if isinstance(value, dict):
-        return sum(_text_bytes(v) for k, v in value.items() if k not in ("role", "type", "id"))
+        skip = ("role", "type", "id", "signature")
+        return sum(_text_bytes(v) for k, v in value.items() if k not in skip)
     return sum(map(_text_bytes, value)) if isinstance(value, list) else 0
 
 
@@ -266,13 +273,19 @@ class Completion:
 
 
 async def complete(
-    request: ChatCompletionRequest, caller: Caller, http_request: Request, endpoint: str
+    request: ChatCompletionRequest, caller: Caller, http_request: Request, endpoint: str,
+    call: Callable[..., AsyncIterator[Any]] | None = None,
 ) -> Completion:
-    """Answer a chat request, or raise GatewayError. See the module docstring."""
+    """
+    Answer a chat request, or raise GatewayError. See the module docstring.
+
+    `call` stands in for Router.generate or Router.stream, as in Router.route_request. What it
+    makes of provider 'anthropic' is never cached: see gateway/messages.py.
+    """
     log = RequestLog(request, caller, endpoint, http_request.headers.get("x-request-id"))
     result = None
     try:
-        result = await _complete(request, caller, http_request, log)
+        result = await _complete(request, caller, http_request, log, call)
         if result.response:
             log.status = "success"
         result.headers["X-Request-ID"] = log.request_id
@@ -303,7 +316,8 @@ def _as_gateway_error(e: Exception) -> GatewayError:
 
 
 async def _complete(
-    request: ChatCompletionRequest, caller: Caller, http_request: Request, log: RequestLog
+    request: ChatCompletionRequest, caller: Caller, http_request: Request, log: RequestLog,
+    call: Callable[..., AsyncIterator[Any]] | None,
 ) -> Completion:
     # Settles which provider and model are meant, so that two spellings of the same
     # request are the same request to the limits and the cache.
@@ -312,6 +326,9 @@ async def _complete(
 
     # Taken now because routing may rewrite the request. None: it cannot be cached.
     slot = cache.slot(request, caller.id, route)
+    targets = route["targets"] if route else [{"provider": request.provider}]
+    if call and any(target["provider"] == "anthropic" for target in targets):
+        slot = None
     cache_control = ",".join(http_request.headers.getlist("cache-control")).lower()
     directives = {d.strip() for d in cache_control.split(",")}
     if "no-store" in directives:
@@ -346,13 +363,13 @@ async def _complete(
         headers["X-Semantic-Similarity"] = f"{slot.similarity:.4f}"
 
     if request.stream:
-        chunks = router.stream_request(request, log.trace)
+        chunks = router.stream_request(request, log.trace, call)
         first = await _first_chunk(chunks, http_request)
         log.ttft_ms = log.elapsed_ms()
         headers["X-Provider"] = log.trace.provider or ""
         return Completion(stream=ChunkStream(first, chunks, log, store), headers=headers)
 
-    result = await router.route_request(request, log.trace)
+    result = await router.route_request(request, log.trace, call)
     await store(result.response)
     headers["X-Provider"] = result.provider
     headers["X-Latency-Ms"] = f"{result.latency_ms:.1f}"

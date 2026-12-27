@@ -91,11 +91,12 @@ class Router:
         The first answer any target gives, or the most useful of their errors: a
         ProviderResult, or whatever `call` yields in place of a chat completion.
         """
-        async with aclosing(self._route(request, trace, call or self._generate)) as results:
+        async with aclosing(self._route(request, trace, call or self.generate)) as results:
             return await anext(results)
 
     async def stream_request(
-        self, request: ChatCompletionRequest, trace: RouteTrace | None = None
+        self, request: ChatCompletionRequest, trace: RouteTrace | None = None,
+        call: Callable[..., AsyncIterator[dict]] | None = None,
     ) -> AsyncIterator[dict]:
         """
         Like route_request, but yields OpenAI chunks as the provider produces them.
@@ -104,7 +105,7 @@ class Router:
         client holds part of an answer, so any failure is raised, including a stream that
         just stops without a finish reason. Closing this generator closes the upstream request.
         """
-        async with aclosing(self._route(request, trace, self._stream)) as chunks:
+        async with aclosing(self._route(request, trace, call or self.stream)) as chunks:
             async for chunk in chunks:
                 yield chunk
 
@@ -205,7 +206,7 @@ class Router:
 
         raise self._most_useful(errors, targets)
 
-    async def _generate(
+    async def generate(
         self, provider: LLMProvider, provider_name: str, key_id: int,
         request: ChatCompletionRequest, trace: RouteTrace,
     ) -> AsyncIterator[ProviderResult]:
@@ -219,7 +220,7 @@ class Router:
         )
         yield result
 
-    async def _stream(
+    async def stream(
         self, provider: LLMProvider, provider_name: str, key_id: int,
         request: ChatCompletionRequest, trace: RouteTrace,
     ) -> AsyncIterator[dict]:
@@ -354,12 +355,14 @@ class Router:
             return best
         last = [error for error in errors if rank(error)[0] == 2][-1]
         providers = ", ".join(dict.fromkeys(f"'{provider}'" for provider, _ in targets))
-        return Exception(
+        summary = Exception(
             f"All API keys exhausted for provider {providers}. "
             f"{len(errors)} attempt(s) failed. Last error: "
             # httpx's own text has the provider's URL in it, which is not the caller's business.
             f"{f'the provider answered {_status(last)}' if _status(last) else last}"
         )
+        summary.__cause__ = last
+        return summary
 
 
 def _status(error: Exception) -> int:

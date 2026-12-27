@@ -145,15 +145,12 @@ async def embeddings(
     request: EmbeddingRequest, http_request: Request, caller: Caller = Depends(require_client)
 ) -> Response:
     # What the router, the limits and the log know how to read.
-    extra = request.model_extra or {}
-    target = ChatCompletionRequest(
-        model=request.model, provider=request.provider, messages=[],
-        **{name: extra[name] for name in limits.STEERING_FIELDS if name in extra},
-    )
+    target = ChatCompletionRequest(model=request.model, provider=request.provider, messages=[])
     log = RequestLog(target, caller, "/v1/embeddings", http_request.headers.get("x-request-id"))
     log.cache = "BYPASS"
     try:
         route = await provider_router.prepare(target)
+        limits.check_steering(caller, request.model_extra or {})
         log.held = await limits.check(caller, target, route)
         if target.provider is None:
             # Vectors of different models cannot be compared, so failing over between a
