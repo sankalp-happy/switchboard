@@ -4,10 +4,10 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SwitchBoard: a self-hosted operator for every LLM call</title>
-<meta name="description" content="SwitchBoard is a self-hosted, OpenAI-compatible LLM gateway. Semantic caching on Redis, automatic API-key rotation with failover across Groq, Google and Anthropic, and Prometheus + Grafana observability. One command to install.">
+<meta name="description" content="SwitchBoard is a self-hosted LLM gateway for OpenAI and Anthropic clients. Tokens with budgets per application, failover between keys and providers, a response cache, and a cost log. One command to install.">
 <meta name="color-scheme" content="light dark">
 <meta property="og:title" content="SwitchBoard: a self-hosted operator for every LLM call">
-<meta property="og:description" content="Semantic caching, automatic key rotation, and production-grade observability in front of Groq, Google and Anthropic. Self-hosted, OpenAI-compatible.">
+<meta property="og:description" content="Tokens with budgets, failover between keys and providers, a response cache and cost tracking, in front of Groq, Google, Anthropic and any OpenAI-compatible service. Self-hosted.">
 <meta property="og:type" content="website">
 <!-- Applied before first paint so a stored preference never flashes the
      other theme. Must stay inline and stay above the stylesheet. -->
@@ -60,11 +60,11 @@
     <div>
       <h1 class="display">Patch every LLM call through <em>one board</em>.</h1>
       <p class="lede">
-        SwitchBoard sits between your application and Groq, Google, Anthropic or any
-        OpenAI-compatible provider. It answers
-        repeat questions from a semantic cache instead of the provider, rotates across your API
-        keys the moment one hits a rate limit, and reports every hop to Prometheus. The endpoint
-        is OpenAI-compatible. Change the base URL and key, keep your client.
+        SwitchBoard sits between your applications and Groq, Google, Anthropic or any
+        OpenAI-compatible provider. It gives each application its own token and budget, moves
+        to another key or provider when one fails, answers repeat questions from a cache, and
+        records what every request cost. Keep your OpenAI or Anthropic client; change its base
+        URL and key.
       </p>
 
       <div class="hero__cta">
@@ -96,7 +96,7 @@
         </span>
       </figcaption>
 
-      <svg viewBox="0 0 620 400" role="img" aria-label="A patch panel: one incoming request jack is corded to three destination jacks: semantic cache, router, and provider adapters.">
+      <svg viewBox="0 0 620 400" role="img" aria-label="A patch panel: one incoming request jack is corded to three destination jacks: response cache, router, and providers.">
         <defs>
           <!-- Stops are coloured from CSS so the brass re-tints per theme. -->
           <radialGradient id="brass" cx="35%" cy="30%">
@@ -124,7 +124,7 @@
           <circle class="pf-hole" cx="86" cy="170" r="11.5"/>
           <circle class="dot-warn" cx="86" cy="170" r="5"/>
           <text class="svg-label svg-label--key" x="86" y="222" text-anchor="middle">Request in</text>
-          <text class="svg-sub" x="86" y="238" text-anchor="middle">POST /v1/chat/completions</text>
+          <text class="svg-sub" x="86" y="238" text-anchor="middle">openai or anthropic api</text>
         </g>
 
         <!-- destination jacks -->
@@ -132,22 +132,22 @@
           <circle class="pf-ring" cx="420" cy="90" r="17"/>
           <circle class="pf-hole" cx="420" cy="90" r="9.5"/>
           <circle class="dot-ok" cx="420" cy="90" r="4"/>
-          <text class="svg-label" x="452" y="86">Semantic cache</text>
-          <text class="svg-sub"   x="452" y="102">redis 7 · gemini embeddings</text>
+          <text class="svg-label" x="452" y="86">Response cache</text>
+          <text class="svg-sub"   x="452" y="102">exact · semantic</text>
         </g>
         <g>
           <circle class="pf-ring" cx="420" cy="170" r="17"/>
           <circle class="pf-hole" cx="420" cy="170" r="9.5"/>
           <circle class="dot-warn" cx="420" cy="170" r="5"/>
           <text class="svg-label svg-label--key" x="452" y="166">Router</text>
-          <text class="svg-sub"   x="452" y="182">key selection · failover</text>
+          <text class="svg-sub"   x="452" y="182">keys · aliases · breakers</text>
         </g>
         <g>
           <circle class="pf-ring" cx="420" cy="250" r="17"/>
           <circle class="pf-hole" cx="420" cy="250" r="9.5"/>
           <circle class="dot-info" cx="420" cy="250" r="4"/>
           <text class="svg-label" x="452" y="246">Providers</text>
-          <text class="svg-sub"   x="452" y="262">groq · google · anthropic</text>
+          <text class="svg-sub"   x="452" y="262">built in, or your own</text>
         </g>
 
         <!-- lamp rail -->
@@ -158,14 +158,14 @@
           <circle class="dot-warn" cx="214" cy="367" r="5"/>
           <text class="svg-sub" x="228" y="371">X-CACHE: MISS</text>
           <circle class="dot-alarm" cx="404" cy="367" r="5"/>
-          <text class="svg-sub" x="418" y="371">429 → ROTATE KEY</text>
+          <text class="svg-sub" x="418" y="371">429 → NEXT KEY</text>
         </g>
       </svg>
 
       <div class="readout">
-        <div><b>&gt;</b> "Say hi in five words."&nbsp;&nbsp;&nbsp;&nbsp;<span class="miss">X-Cache: MISS</span> · X-Provider: groq · X-Latency-Ms: 424.0</div>
-        <div><b>&gt;</b> "Say hi in five words."&nbsp;&nbsp;&nbsp;&nbsp;<span class="hit">X-Cache: HIT</span> · <span class="sim">X-Semantic-Similarity: 1.0000</span></div>
-        <div><b>&gt;</b> "Greet me using five words."&nbsp;<span class="hit">X-Cache: HIT</span> · <span class="sim">X-Semantic-Similarity: 0.9144</span></div>
+        <div><b>&gt;</b> "Say hi in five words."&nbsp;&nbsp;&nbsp;&nbsp;<span class="miss">X-Cache: MISS</span> · X-Provider: groq</div>
+        <div><b>&gt;</b> "Say hi in five words."&nbsp;&nbsp;&nbsp;&nbsp;<span class="hit">X-Cache: HIT</span> · <span class="sim">X-Cache-Type: exact</span></div>
+        <div><b>&gt;</b> "Greet me using five words."&nbsp;<span class="hit">X-Cache: HIT</span> · <span class="sim">X-Cache-Type: semantic</span></div>
       </div>
     </figure>
 
@@ -183,39 +183,36 @@
     <div class="sec-head">
       <h2 class="sec-title">Three things break when you call a provider directly.</h2>
       <p class="lede">
-        None of them are exotic. They show up the first week you put a prototype in front of
-        real traffic, and every one of them is a gateway's job, not your application's.
+        They are the gateway's job, not your application's.
       </p>
     </div>
 
     <div class="faults">
       <article class="fault">
         <div class="fault__n">Fault 01</div>
-        <h3>Keys run dry mid-traffic</h3>
+        <h3>Keys and providers fail mid-traffic</h3>
         <p>
-          Provider keys carry hard per-minute token and request ceilings. One <span class="inline">429</span>
-          and the call fails, while a second key sits idle in your <span class="inline">.env</span>.
-          SwitchBoard marks the exhausted key, retries the next one, and only surfaces an error
-          once every key is genuinely spent.
+          Provider keys have limits per minute, and providers have outages. One <span class="inline">429</span> or <span class="inline">503</span>
+          and the call fails, while a second key sits unused. SwitchBoard tries the next key, and
+          with an alias the next provider. The caller sees an error only when none of them answers.
         </p>
       </article>
       <article class="fault">
         <div class="fault__n">Fault 02</div>
-        <h3>You pay twice for one question</h3>
+        <h3>Every application shares one key</h3>
         <p>
-          People ask the same thing in different words all day long. Hash-based caches miss
-          every rephrasing. SwitchBoard embeds the prompt and compares it by cosine similarity,
-          so <em>"greet me using five words"</em> hits the entry stored for
-          <em>"say hi in five words."</em>
+          Hand out a provider key and any script can spend all of it. SwitchBoard gives each
+          application a token of its own, with a rate limit, a budget and a list of models. You can
+          change or revoke it without touching the others.
         </p>
       </article>
       <article class="fault">
         <div class="fault__n">Fault 03</div>
-        <h3>No view of what's happening</h3>
+        <h3>Nobody knows what it cost</h3>
         <p>
-          A provider SDK hands back a response, not a hit rate, a p95, or a count of key
-          rotations. SwitchBoard exposes all of it on <span class="inline">/metrics</span> and
-          ships a Grafana dashboard that is provisioned for you at first boot.
+          A provider SDK hands back a response, not the spend per application or the reason a call
+          failed. SwitchBoard logs the tokens, cost, latency and outcome of every request, and
+          shows them in its dashboard. It never logs the text.
         </p>
       </article>
     </div>
@@ -228,13 +225,13 @@
     <div class="srail">
       <span class="srail__n">What's on the board</span>
       <i class="srail__r" aria-hidden="true"></i>
-      <span class="srail__d">8 modules</span>
+      <span class="srail__d">10 modules</span>
     </div>
     <div class="sec-head">
-      <h2 class="sec-title">A small, legible gateway, not a platform.</h2>
+      <h2 class="sec-title">What the gateway does.</h2>
       <p class="lede">
-        Roughly 2,500 lines of Python you can read in an afternoon. Every part of it is
-        listed here, and every claim on this page maps to a file in the repository.
+        One Python process with SQLite and Redis. Each part names the file it lives in, so you can
+        check every claim against the source.
       </p>
     </div>
 
@@ -242,11 +239,10 @@
 
       <article class="item">
         <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M7 3v5M17 3v5"/><rect x="4" y="8" width="16" height="6" rx="2"/><path d="M12 14v4a3 3 0 0 0 3 3h1"/></svg></div>
-        <h3 class="item__name">Drop-in OpenAI-compatible surface</h3>
+        <h3 class="item__name">Works with the client you have</h3>
         <div class="item__body">
           <p>
-            <span class="inline">POST /v1/chat/completions</span> accepts and returns the shapes your
-            client already speaks. Point the SDK at SwitchBoard and use a client token as its API key.
+            Speaks OpenAI's Chat Completions and Responses APIs and Anthropic's Messages API, each with every provider. Requests to Anthropic through its own API are passed on unchanged. Embeddings and a model list are there too.
           </p>
           <div class="code code--flush">
             <div class="code__bar"><span class="code__lang">python</span><button class="code__copy" type="button">Copy</button></div>
@@ -257,35 +253,97 @@ client = <span class="t-fn">OpenAI</span>(
     api_key=<span class="t-str">"your-client-token"</span>,   <span class="t-com"># SwitchBoard holds the provider keys</span>
 )</code></pre>
           </div>
+          <dl class="pairs">
+            <div><dt>POST</dt><dd>/v1/chat/completions</dd></div>
+            <div><dt>POST</dt><dd>/v1/responses</dd></div>
+            <div><dt>POST</dt><dd>/v1/messages</dd></div>
+            <div><dt>POST</dt><dd>/v1/embeddings</dd></div>
+          </dl>
         </div>
-        <div class="item__meta"><b>gateway/main.py</b>openai sdk compatible</div>
+        <div class="item__meta"><b>gateway/</b>openai · anthropic · claude code</div>
       </article>
 
       <article class="item">
-        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7" opacity=".6"/><circle cx="12" cy="12" r="10.5" opacity=".3"/></svg></div>
-        <h3 class="item__name">Semantic caching</h3>
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="12" r="4"/><path d="M12 12h9M18 12v3.5M15 12v2.5"/></svg></div>
+        <h3 class="item__name">Client tokens &amp; budgets</h3>
         <div class="item__body">
           <p>
-            Prompts are embedded with <span class="inline">gemini-embedding-001</span> and compared
-            by cosine similarity. Anything at or above <b>0.90</b> is served from Redis with a
-            one-hour TTL. No provider call, no tokens spent.
+            One token per application, with requests and tokens per minute, a daily or monthly budget in dollars, an expiry date and the models it may use. Changes apply on the next request. Only a hash of the token is stored.
           </p>
         </div>
-        <div class="item__meta"><b>cache/redis_client.py</b>threshold 0.90 · ttl 3600s</div>
+        <div class="item__meta"><b>gateway/limits.py</b>limits per token</div>
+      </article>
+
+      <article class="item">
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 7h7M14 7h7M3 17h3M10 17h11"/><circle cx="12" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg></div>
+        <h3 class="item__name">Aliases &amp; fallback</h3>
+        <div class="item__body">
+          <p>
+            Let applications ask for <span class="inline">fast</span> and decide yourself what that means: up to ten targets, by priority or by weight. If one fails, the next answers. A provider that keeps failing is put last until it recovers.
+          </p>
+        </div>
+        <div class="item__meta"><b>routing/router.py</b>aliases · circuit breakers</div>
       </article>
 
       <article class="item">
         <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M20 12a8 8 0 0 1-13.7 5.6M4 12a8 8 0 0 1 13.7-5.6"/><path d="M17.5 3v3.6h-3.6M6.5 21v-3.6h3.6"/></svg></div>
-        <h3 class="item__name">Rotation &amp; failover</h3>
+        <h3 class="item__name">Key rotation</h3>
         <div class="item__body">
           <p>
-            Register as many keys per provider as you like. The router picks the one with the most
-            remaining quota, then walks the rest on <span class="inline">429</span>,
-            <span class="inline">401</span> or <span class="inline">5xx</span>. A sweeper revives
-            expired keys every five seconds.
+            Add as many keys per provider as you like. The one with the most remaining quota goes first, and the next takes over on <span class="inline">429</span>, <span class="inline">401</span> or <span class="inline">5xx</span>. A key that the provider refuses is disabled.
           </p>
         </div>
-        <div class="item__meta"><b>routing/router.py</b>sweeper 5s</div>
+        <div class="item__meta"><b>core/key_manager.py</b>per provider</div>
+      </article>
+
+      <article class="item">
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="12" cy="12" r="7" opacity=".6"/><circle cx="12" cy="12" r="10.5" opacity=".3"/></svg></div>
+        <h3 class="item__name">Response cache</h3>
+        <div class="item__body">
+          <p>
+            Identical requests are answered from Redis, with nothing else to set up. Add a Google key and rephrased questions can match too. Each caller has its own entries, and numbers in a question must match exactly.
+          </p>
+        </div>
+        <div class="item__meta"><b>cache/redis_client.py</b>exact · semantic</div>
+      </article>
+
+      <article class="item">
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h16M7 20v-6M12 20V5M17 20v-9"/></svg></div>
+        <h3 class="item__name">Cost &amp; request log</h3>
+        <div class="item__body">
+          <p>
+            One row per request: who asked, which provider answered, tokens, cost, latency and outcome. Prompts and replies are never stored in it. Prices are a table you can edit, and an unknown price shows as unknown, not as zero.
+          </p>
+        </div>
+        <div class="item__meta"><b>core/request_log.py</b>kept 90 days by default</div>
+      </article>
+
+      <article class="item">
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 12h2M10 12h10M4 17h8M16 17h4"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="14" cy="17" r="2"/></svg></div>
+        <h3 class="item__name">Dashboard &amp; admin API</h3>
+        <div class="item__body">
+          <p>
+            Seven tabs: overview, requests, clients, routes, provider keys, prices and a playground. Whatever you set there works without a restart, and through the admin API too.
+          </p>
+        </div>
+        <div class="item__meta"><b>vis/ · gateway/admin.py</b>port 3000</div>
+      </article>
+
+      <article class="item">
+        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 14a8.5 8.5 0 0 1 17 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/><path d="M3.5 18h17"/></svg></div>
+        <h3 class="item__name">Metrics &amp; alerts</h3>
+        <div class="item__body">
+          <p>
+            Prometheus metrics for spend, latency, fallbacks and the cache, with a Grafana dashboard already set up. A webhook can tell you when a key is refused, a provider goes down or a budget runs out.
+          </p>
+          <dl class="pairs">
+            <div><dt>Spend</dt><dd>cost_usd_total</dd></div>
+            <div><dt>First token</dt><dd>time_to_first_token_seconds</dd></div>
+            <div><dt>Fallback</dt><dd>fallbacks_total</dd></div>
+            <div><dt>Cache</dt><dd>cache_hits_total</dd></div>
+          </dl>
+        </div>
+        <div class="item__meta"><b>core/metrics.py · core/alerts.py</b>prefixed switchboard_</div>
       </article>
 
       <article class="item">
@@ -293,77 +351,21 @@ client = <span class="t-fn">OpenAI</span>(
         <h3 class="item__name">Keys encrypted at rest</h3>
         <div class="item__body">
           <p>
-            Provider credentials are sealed with Fernet before they touch SQLite and are only ever
-            returned masked: <span class="inline">gsk_…4f2a</span>. The
-            <span class="inline">ENCRYPTION_KEY</span> stays in your environment.
+            Provider keys are encrypted with Fernet before they are written to SQLite, and shown only masked. The <span class="inline">ENCRYPTION_KEY</span> stays in your environment.
           </p>
         </div>
         <div class="item__meta"><b>core/key_manager.py</b>fernet · sqlite</div>
       </article>
 
       <article class="item">
-        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3 7h7M14 7h7M3 17h3M10 17h11"/><circle cx="12" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg></div>
-        <h3 class="item__name">Per-request routing</h3>
-        <div class="item__body">
-          <p>
-            Set <span class="inline">"provider"</span> in the request body to pin a single call to
-            <span class="inline">groq</span>, <span class="inline">google</span> or
-            <span class="inline">anthropic</span>, or to an
-            OpenAI-compatible provider you added by name and base URL. Omit it and
-            <span class="inline">SWITCHBOARD_PROVIDER</span> decides.
-          </p>
-        </div>
-        <div class="item__meta"><b>providers/</b>3 built in</div>
-      </article>
-
-      <article class="item">
         <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.6 20.5 6v6c0 5-3.6 8.3-8.5 9.4C7.1 20.3 3.5 17 3.5 12V6Z"/><path d="M9 12l2.2 2.2L15.5 10"/></svg></div>
-        <h3 class="item__name">Self-hosted by default</h3>
+        <h3 class="item__name">Self-hosted</h3>
         <div class="item__body">
           <p>
-            There is no SwitchBoard service to sign up for. The whole stack runs from one Compose
-            file on hardware you control: gateway, Redis, Prometheus, Grafana, admin UI.
-            Prompts go only to the provider you chose and, if you turn on the semantic cache, to
-            Google for embedding.
+            There is no SwitchBoard service to sign up for. The whole stack runs from one Compose file on hardware you control. Prompts go only to the provider you chose and, if you turn on semantic matching, to Google for embedding.
           </p>
         </div>
         <div class="item__meta"><b>docker-compose.yml</b>5 services</div>
-      </article>
-
-      <article class="item">
-        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M3.5 14a8.5 8.5 0 0 1 17 0"/><path d="M12 14l4-4"/><circle cx="12" cy="14" r="1.4" fill="currentColor" stroke="none"/><path d="M3.5 18h17"/></svg></div>
-        <h3 class="item__name">Instrumented, not guessed at</h3>
-        <div class="item__body">
-          <p>
-            Seven purpose-built metric families plus automatic FastAPI instrumentation, scraped
-            every 15 seconds and rendered by a Grafana dashboard that provisions itself.
-          </p>
-          <dl class="pairs">
-            <div><dt>Cache</dt><dd>cache_hits_total</dd></div>
-            <div><dt>Latency</dt><dd>provider_latency_seconds</dd></div>
-            <div><dt>Rotation</dt><dd>key_switches_total</dd></div>
-            <div><dt>Tokens</dt><dd>tokens_processed_total</dd></div>
-          </dl>
-        </div>
-        <div class="item__meta"><b>core/metrics.py</b>prefixed switchboard_</div>
-      </article>
-
-      <article class="item">
-        <div class="item__ico"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 12h2M10 12h10M4 17h8M16 17h4"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="14" cy="17" r="2"/></svg></div>
-        <h3 class="item__name">Admin API &amp; control panel</h3>
-        <div class="item__body">
-          <p>
-            Add, disable and delete keys without a restart, and read live quota state per key.
-            A static control panel ships in the stack on port 3000, proxied to the gateway by nginx.
-          </p>
-          <dl class="pairs">
-            <div><dt>POST</dt><dd>/admin/keys</dd></div>
-            <div><dt>GET</dt><dd>/admin/providers</dd></div>
-            <div><dt>GET</dt><dd>/admin/keys/usage</dd></div>
-            <div><dt>GET</dt><dd>/admin/stats</dd></div>
-          </dl>
-        </div>
-        <div class="item__meta"><b>gateway/admin.py · vis/</b>port 3000</div>
       </article>
 
     </div>
@@ -382,7 +384,8 @@ client = <span class="t-fn">OpenAI</span>(
       <h2 class="sec-title">One request, end to end.</h2>
       <p class="lede">
         Everything inside the dashed boundary is a single FastAPI process. Redis, Prometheus and
-        Grafana are sibling containers; the providers are the only hop that leaves your network.
+        Grafana are sibling containers. Only provider calls, and the embeddings and alerts you
+        turn on, leave your network.
       </p>
     </div>
 
@@ -404,7 +407,7 @@ client = <span class="t-fn">OpenAI</span>(
       </svg>
 
       <!-- ---------- wide ---------- -->
-      <svg class="dia--wide" viewBox="0 0 1160 500" role="img" aria-label="Architecture diagram. A client posts to the gateway. The semantic cache checks Redis; a hit returns immediately. On a miss the router consults the key manager in SQLite, calls a provider adapter, and the adapter calls Groq, Google or Anthropic. Prometheus scrapes the gateway metrics endpoint and Grafana reads Prometheus.">
+      <svg class="dia--wide" viewBox="0 0 1160 500" role="img" aria-label="Architecture diagram. A client posts to the gateway, which checks the token's limits and then the response cache in Redis; a hit returns immediately. On a miss the router gets keys from the key manager in SQLite and calls a provider adapter, and the adapter calls Groq, Google, Anthropic or a provider you added. Prometheus scrapes the gateway metrics endpoint and Grafana reads Prometheus.">
         <!-- gateway boundary -->
         <rect class="zone" x="186" y="36" width="642" height="418" rx="8"/>
         <text class="zone-label" x="204" y="60">SWITCHBOARD GATEWAY · FASTAPI · UVICORN</text>
@@ -412,25 +415,25 @@ client = <span class="t-fn">OpenAI</span>(
         <!-- client -->
         <rect class="node-box" x="16" y="196" width="132" height="88" rx="4"/>
         <text class="node-t" x="82" y="234" text-anchor="middle">CLIENT</text>
-        <text class="node-s" x="82" y="252" text-anchor="middle">openai sdk · curl</text>
+        <text class="node-s" x="82" y="252" text-anchor="middle">openai · anthropic</text>
 
         <!-- redis -->
         <rect class="node-box" x="212" y="76" width="160" height="76" rx="4"/>
         <text class="node-t" x="292" y="108" text-anchor="middle">REDIS 7</text>
-        <text class="node-s" x="292" y="126" text-anchor="middle">embeddings + responses</text>
+        <text class="node-s" x="292" y="126" text-anchor="middle">answers + embeddings</text>
         <text class="node-s" x="292" y="141" text-anchor="middle">ttl 3600s</text>
 
-        <!-- semantic cache -->
+        <!-- limits + cache -->
         <rect class="node-box node-box--key" x="212" y="196" width="160" height="88" rx="4"/>
-        <text class="node-t" x="292" y="230" text-anchor="middle">SEMANTIC CACHE</text>
-        <text class="node-s" x="292" y="248" text-anchor="middle">cosine ≥ 0.90</text>
-        <text class="node-s" x="292" y="263" text-anchor="middle">gemini-embedding-001</text>
+        <text class="node-t" x="292" y="230" text-anchor="middle">LIMITS + CACHE</text>
+        <text class="node-s" x="292" y="248" text-anchor="middle">budget · rate · model</text>
+        <text class="node-s" x="292" y="263" text-anchor="middle">exact, then semantic</text>
 
         <!-- router -->
         <rect class="node-box node-box--key" x="418" y="196" width="150" height="88" rx="4"/>
         <text class="node-t" x="493" y="230" text-anchor="middle">ROUTER</text>
-        <text class="node-s" x="493" y="248" text-anchor="middle">picks best key</text>
-        <text class="node-s" x="493" y="263" text-anchor="middle">retries on 429/401/5xx</text>
+        <text class="node-s" x="493" y="248" text-anchor="middle">targets, then keys</text>
+        <text class="node-s" x="493" y="263" text-anchor="middle">fails over · breakers</text>
 
         <!-- key manager -->
         <rect class="node-box" x="402" y="336" width="182" height="84" rx="4"/>
@@ -441,7 +444,7 @@ client = <span class="t-fn">OpenAI</span>(
         <!-- adapter -->
         <rect class="node-box" x="628" y="196" width="176" height="88" rx="4"/>
         <text class="node-t" x="716" y="230" text-anchor="middle">PROVIDER ADAPTER</text>
-        <text class="node-s" x="716" y="248" text-anchor="middle">httpx · unified schema</text>
+        <text class="node-s" x="716" y="248" text-anchor="middle">one per api shape</text>
         <text class="node-s" x="716" y="263" text-anchor="middle">reads x-ratelimit-*</text>
 
         <!-- providers -->
@@ -449,7 +452,7 @@ client = <span class="t-fn">OpenAI</span>(
         <text class="node-t" x="946" y="208" text-anchor="middle">PROVIDERS</text>
         <text class="node-s" x="946" y="232" text-anchor="middle">groq</text>
         <text class="node-s" x="946" y="250" text-anchor="middle">google</text>
-        <text class="node-s" x="946" y="268" text-anchor="middle">anthropic</text>
+        <text class="node-s" x="946" y="268" text-anchor="middle">anthropic · custom</text>
         <text class="node-s node-s--exit" x="946" y="290" text-anchor="middle">leaves your network</text>
 
         <!-- telemetry -->
@@ -491,17 +494,17 @@ client = <span class="t-fn">OpenAI</span>(
       </svg>
 
       <!-- ---------- tall / mobile ---------- -->
-      <svg class="dia--tall" viewBox="0 0 380 980" role="img" aria-label="Architecture diagram, vertical layout. Client to semantic cache to Redis, then router to key manager, then provider adapter to Groq, Google or Anthropic. A cache hit returns straight to the client. Prometheus scrapes the gateway and Grafana reads Prometheus.">
+      <svg class="dia--tall" viewBox="0 0 380 980" role="img" aria-label="Architecture diagram, vertical layout. Client to limits and response cache, which uses Redis, then router to key manager, then provider adapter to Groq, Google, Anthropic or a provider you added. A cache hit returns straight to the client. Prometheus scrapes the gateway and Grafana reads Prometheus.">
         <rect class="zone" x="58" y="104" width="298" height="520" rx="8"/>
         <text class="zone-label zone-label--tight" x="70" y="126">SWITCHBOARD GATEWAY</text>
 
         <rect class="node-box" x="80" y="16" width="240" height="60" rx="4"/>
         <text class="node-t" x="200" y="42" text-anchor="middle">CLIENT</text>
-        <text class="node-s" x="200" y="60" text-anchor="middle">openai sdk · curl</text>
+        <text class="node-s" x="200" y="60" text-anchor="middle">openai · anthropic</text>
 
         <rect class="node-box node-box--key" x="80" y="142" width="240" height="66" rx="4"/>
-        <text class="node-t" x="200" y="170" text-anchor="middle">SEMANTIC CACHE</text>
-        <text class="node-s" x="200" y="188" text-anchor="middle">cosine ≥ 0.90 · gemini</text>
+        <text class="node-t" x="200" y="170" text-anchor="middle">LIMITS + CACHE</text>
+        <text class="node-s" x="200" y="188" text-anchor="middle">budget · rate · exact · semantic</text>
 
         <rect class="node-box" x="80" y="244" width="240" height="58" rx="4"/>
         <text class="node-t" x="200" y="270" text-anchor="middle">REDIS 7</text>
@@ -509,7 +512,7 @@ client = <span class="t-fn">OpenAI</span>(
 
         <rect class="node-box node-box--key" x="80" y="348" width="240" height="66" rx="4"/>
         <text class="node-t" x="200" y="376" text-anchor="middle">ROUTER</text>
-        <text class="node-s" x="200" y="394" text-anchor="middle">retries on 429/401/5xx</text>
+        <text class="node-s" x="200" y="394" text-anchor="middle">fails over · breakers</text>
 
         <rect class="node-box" x="80" y="450" width="240" height="58" rx="4"/>
         <text class="node-t" x="200" y="476" text-anchor="middle">KEY MANAGER</text>
@@ -521,7 +524,7 @@ client = <span class="t-fn">OpenAI</span>(
 
         <rect class="node-box" x="80" y="654" width="240" height="76" rx="4"/>
         <text class="node-t" x="200" y="682" text-anchor="middle">PROVIDERS</text>
-        <text class="node-s" x="200" y="702" text-anchor="middle">groq · google · anthropic</text>
+        <text class="node-s" x="200" y="702" text-anchor="middle">groq · google · anthropic · custom</text>
         <text class="node-s node-s--exit" x="200" y="719" text-anchor="middle">leaves your network</text>
 
         <rect class="node-box" x="80" y="810" width="240" height="56" rx="4"/>
@@ -551,20 +554,19 @@ client = <span class="t-fn">OpenAI</span>(
     </div>
 
     <ol class="steps">
-      <li><b>Request arrives</b> FastAPI checks the bearer token and validates the body against <span class="inline">ChatCompletionRequest</span>.</li>
-      <li><b>Cache lookup</b> Messages are joined and embedded, then compared by cosine similarity against stored embeddings for the same model, provider and parameters.</li>
-      <li><b>Hit or miss</b> At <span class="inline">≥ 0.90</span> the stored response returns immediately with <span class="inline">X-Cache: HIT</span>. Otherwise the router takes over.</li>
-      <li><b>Key selection</b> The key manager returns the enabled key with the most remaining quota, decrypting it from SQLite only at the moment of use.</li>
-      <li><b>Provider call</b> The adapter sends the request over HTTPX, normalises the reply, and hands back the <span class="inline">x-ratelimit-*</span> headers.</li>
-      <li><b>Settle up</b> Quotas and per-key usage are written back, metrics increment, the response is cached, and the client gets <span class="inline">X-Provider</span> and <span class="inline">X-Latency-Ms</span>.</li>
+      <li><b>Request arrives</b> The token is checked, then its allowed models, budget and limits per minute.</li>
+      <li><b>Cache lookup</b> Redis is asked for an identical request, then for a similar question from the same caller.</li>
+      <li><b>Hit or miss</b> A hit returns at once with <span class="inline">X-Cache: HIT</span>. Otherwise the router takes over.</li>
+      <li><b>Key selection</b> The alias gives the targets, and each target's keys are tried with the most remaining quota first.</li>
+      <li><b>Provider call</b> The adapter sends the request in the provider's own format. If it fails, the next key or target is tried.</li>
+      <li><b>Settle up</b> The answer is cached, the tokens are counted against the budget, and one row goes into the request log.</li>
     </ol>
 
     <div class="note note--warn">
-      <b>On failure:</b> a <span class="inline">429</span> marks the key exhausted and moves to the next;
-      a <span class="inline">401</span> disables the key permanently; a <span class="inline">5xx</span> just
-      moves on. Only when every enabled key for that provider has been tried does the caller see a
-      <span class="inline">502</span>. A background sweeper restores keys whose rate-limit window has
-      expired every five seconds.
+      <b>On failure:</b> a <span class="inline">429</span> marks the key as used up and moves to the next one. A <span class="inline">401</span> disables
+      the key until you enable it again. A <span class="inline">5xx</span> just moves on. When a provider's keys are spent, the
+      alias's next target is tried. If nothing answers, the caller gets a <span class="inline">429</span> when keys were rate
+      limited, or the provider's error.
     </div>
   </div>
 </section>
@@ -575,14 +577,14 @@ client = <span class="t-fn">OpenAI</span>(
     <div class="srail">
       <span class="srail__n">Telemetry</span>
       <i class="srail__r" aria-hidden="true"></i>
-      <span class="srail__d">9 panels</span>
+      <span class="srail__d">15 panels</span>
     </div>
     <div class="sec-head">
       <h2 class="sec-title">The dashboard is already built.</h2>
       <p class="lede">
         <span class="inline">grafana/dashboards/switchboard.json</span> is provisioned at container
         start against a Prometheus datasource that is also provisioned. Nothing to click through
-        on first boot; these nine panels are simply there.
+        on first boot; these fifteen panels are simply there.
       </p>
     </div>
 
@@ -601,6 +603,12 @@ client = <span class="t-fn">OpenAI</span>(
           <tr><td>Active Keys</td><td>stat</td><td><code>switchboard_active_keys</code></td></tr>
           <tr><td>Tokens Processed</td><td>timeseries</td><td><code>rate(switchboard_tokens_processed_total[5m])</code></td></tr>
           <tr><td>Cache Hits vs Misses</td><td>timeseries</td><td><code>rate(switchboard_cache_hits_total[5m]) · rate(switchboard_cache_misses_total[5m])</code></td></tr>
+          <tr><td>Spend per Hour</td><td>timeseries</td><td><code>sum by (provider, model) (increase(switchboard_cost_usd_total[1h]))</code></td></tr>
+          <tr><td>Requests by Status</td><td>timeseries</td><td><code>sum by (status) (rate(switchboard_requests_total[5m]))</code></td></tr>
+          <tr><td>Time to First Token</td><td>timeseries</td><td><code>histogram_quantile(0.50 / 0.95, sum by (le, provider) (rate(switchboard_time_to_first_token_seconds_bucket[5m])))</code></td></tr>
+          <tr><td>Fallbacks</td><td>timeseries</td><td><code>sum by (from_provider, to_provider) (increase(switchboard_fallbacks_total[5m]))</code></td></tr>
+          <tr><td>Spend (24h)</td><td>stat</td><td><code>sum(increase(switchboard_cost_usd_total[24h]))</code></td></tr>
+          <tr><td>Open Breakers</td><td>stat</td><td><code>switchboard_breaker_open</code></td></tr>
         </tbody>
       </table>
     </div>
@@ -636,9 +644,13 @@ client = <span class="t-fn">OpenAI</span>(
         </div>
         <p class="dim">
           Docker and Docker Compose v2 are the only prerequisites. Provider keys are optional at
-          install time; add them later from the control panel. Without
-          <span class="inline">GOOGLE_API_KEY</span> the gateway still serves traffic; it just runs
-          with the semantic cache disabled.
+          install time; add them later in the dashboard. Without <span class="inline">GOOGLE_API_KEY</span> the cache
+          answers only identical requests.
+        </p>
+        <p class="dim">
+          To look around first, <a href="docs.html#demo">run the demo</a>. <span class="inline">scripts/demo.py</span> starts
+          the gateway and dashboard with a mock provider and sample traffic. It needs Python, but
+          no Docker and no provider key.
         </p>
         <div class="hero__cta stack-sm">
           <a class="btn" href="docs.html#quickstart">
@@ -652,7 +664,7 @@ client = <span class="t-fn">OpenAI</span>(
         <div class="svclist">
           <div><i class="led led--on"></i><span class="n">Gateway API</span><span class="p">:8000</span></div>
           <div><i class="led led--on"></i><span class="n">Swagger docs</span><span class="p">:8000/docs</span></div>
-          <div><i class="led led--on"></i><span class="n">Control panel</span><span class="p">:3000</span></div>
+          <div><i class="led led--on"></i><span class="n">Dashboard</span><span class="p">:3000</span></div>
           <div><i class="led led--warn"></i><span class="n">Redis</span><span class="p">internal</span></div>
           <div><i class="led led--warn"></i><span class="n">Prometheus</span><span class="p">:9090</span></div>
           <div><i class="led led--warn"></i><span class="n">Grafana</span><span class="p">:3001</span></div>
@@ -675,8 +687,8 @@ client = <span class="t-fn">OpenAI</span>(
       <div>
         <div class="foot__brand">SwitchBoard</div>
         <p class="foot__blurb">
-          A multi-provider LLM operations gateway with semantic caching, automatic key rotation
-          and production-grade observability. Self-hosted, always.
+          A self-hosted LLM gateway with client budgets, failover between keys and providers,
+          a response cache and cost tracking.
         </p>
         <div class="hero__cta stack-md">
           <a class="btn" href="https://github.com/sankalp-happy/switchboard">
@@ -692,6 +704,8 @@ client = <span class="t-fn">OpenAI</span>(
           <li><a href="docs.html#quickstart">Quickstart</a></li>
           <li><a href="docs.html#local">Local development</a></li>
           <li><a href="docs.html#usage">Usage</a></li>
+          <li><a href="docs.html#clients">Clients &amp; budgets</a></li>
+          <li><a href="docs.html#routing">Routing &amp; fallback</a></li>
           <li><a href="docs.html#configuration">Configuration</a></li>
           <li><a href="docs.html#admin">Admin API</a></li>
           <li><a href="docs.html#observability">Observability</a></li>

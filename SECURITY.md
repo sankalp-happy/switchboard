@@ -1,10 +1,9 @@
 # Security Policy
 
-SwitchBoard holds provider API keys. It encrypts them at rest with Fernet, stores
-them in SQLite, and guards every route except `/health` and the empty `/docs` page behind
-a bearer token. That
-makes it a credential custodian, so security reports matter more here than they do
-for most small projects. Thank you for taking the time.
+SwitchBoard holds provider API keys. It encrypts them at rest with Fernet, stores them in
+SQLite, and guards every route except `/health`, `/ready` and the empty `/docs` page behind
+a token. Security reports therefore matter more here than for most small projects. Thank
+you for taking the time.
 
 ## Reporting a vulnerability
 
@@ -52,6 +51,8 @@ Only the latest minor release gets fixes. There are no long-term support branche
 
 - Authentication and authorization bypass on `/v1/*`, `/admin/*`, `/metrics`, or `/openapi.json`
 - Recovering plaintext provider API keys from the database, logs, metrics, or an error response
+- Getting around a client token's rate limit, budget, expiry or list of allowed models, beyond
+  the known inaccuracies below
 - Anything that leaks one caller's data to another caller
 - Injection, SSRF, or path traversal reachable from a request
 - Weaknesses in the container or Compose defaults that expose secrets
@@ -61,18 +62,22 @@ Only the latest minor release gets fixes. There are no long-term support branche
 - Anything requiring an attacker to already hold a valid `ADMIN_TOKENS` value. Admin
   tokens are full control by design.
 - Vulnerabilities in the LLM providers themselves. Report those to the vendor.
-- Denial of service from sending a lot of traffic with a valid client token. Per-caller
-  rate limiting is a known gap, tracked in [TODOS.md](docs/TODOS.md).
+- Denial of service from sending a lot of traffic with a token that has no limits, such as
+  the entries of `CLIENT_TOKENS`.
 - Anything that needs an attacker to already have shell access to the host.
 - Missing hardening that is documented as a known limitation in the README.
 
 ## Known limitations
 
-These are deliberate and documented rather than undiscovered. Reporting them is
-welcome but they are already tracked in [TODOS.md](docs/TODOS.md):
+These are tracked in [TODOS.md](docs/TODOS.md), so they need no report:
 
-- **No per-caller rate limiting.** A valid client token can consume the whole provider quota.
-- **The gateway container runs as root.** Deferred over a volume-ownership concern.
+- **Limits are not exact.** Long replies can go over a budget or a limit on tokens per minute, and
+  limits start from zero when the gateway restarts.
+- **A caller can open a provider's circuit breaker** with requests that make the provider answer
+  5xx. For 30 seconds, aliases then prefer their other targets.
+- **Refused requests still write a row** to the request log, so a caller with a valid token can make
+  the database grow.
+- **Prometheus holds a full admin token**, in `prometheus/scrape_token`.
 
 ## Running SwitchBoard safely
 
@@ -82,5 +87,12 @@ welcome but they are already tracked in [TODOS.md](docs/TODOS.md):
   why, and `scripts/verify-hardening.sh` fails if you re-add it.
 - Do not expose the gateway directly to the internet without a reverse proxy that
   terminates TLS. Bearer tokens over plain HTTP are readable in transit.
+- Give each application its own client token (`/admin/clients`) with a budget and a rate limit.
+  Entries of `CLIENT_TOKENS` have no limits.
+- Leave the container's entrypoint in place. It starts as root to fix the ownership of the data
+  volume, then runs the server as user 10001.
+- If you set `GOOGLE_API_KEY`, questions are sent to Google for the cache. See
+  [Data handling](README.md#data-handling).
+- Treat `ALERT_WEBHOOK_URL` as a secret: anyone who has it can post to that channel.
 - Rotate `ADMIN_TOKENS` and `CLIENT_TOKENS` by adding the new value, migrating callers,
   then removing the old one. Both settings accept a comma-separated list for exactly this.

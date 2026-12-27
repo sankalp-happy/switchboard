@@ -1,153 +1,139 @@
-# Semantic cache
+# Response cache
 
-`cache/redis_client.py`, class `RedisCache`. One instance is constructed at module scope in
-`gateway/main.py`.
+The cache keeps finished text answers in Redis and gives them to the same caller again. It is
+in `cache/redis_client.py`; `gateway/completions.py` decides when to use it.
 
-The cache matches on **meaning**, not on exact text. Two differently-worded prompts that
-embed close enough together return the same cached response.
+There are two tiers:
 
-## Constants
-
-| Constant | Value | Meaning |
+| Tier | Matches | Needs |
 |---|---|---|
-| `embedding_model` | `gemini-embedding-001` | Google Gemini embedding model |
-| `similarity_threshold` | `0.9` | Minimum cosine similarity to count as a hit |
-| `ttl` | `3600` | Entry lifetime in seconds |
-| key prefix | `nexus:cache:` | Historical name; predates the project's rename |
+| Exact | The identical request | Redis |
+| Semantic | The same request with a differently worded last message | Redis and `GOOGLE_API_KEY` |
 
-The threshold was raised to 0.9 specifically to avoid false-positive matches between
-distinct semantic statements. Lowering it trades correctness for hit rate, and the failure
-mode is silent: a caller receives a plausible answer to a question they did not ask.
+The exact tier is on by default, **also without a Google key**. An identical request then gets the
+identical answer until it expires, whatever its `temperature`. Set `CACHE_TTL_SECONDS=0` if you
+do not want that.
 
-## Read path
+## What must be equal
 
-Streaming requests bypass the cache in both directions; `gateway/main.py` never calls it for
-them.
+An answer is only reused if all of these are the same:
 
-`get_cached_response(request)` returns a tuple `(response_or_None, highest_similarity)`.
+- **The caller.** Each client token has its own entries. So does each token in `CLIENT_TOKENS` and
+  `ADMIN_TOKENS`. No caller can receive an answer that was made for another.
+- **The model and provider**, after `provider/model` names and the default provider are resolved.
+- **The alias and its targets**, if an alias was used. Editing an alias retires its old answers.
+- **Every parameter the caller set**, whether SwitchBoard knows it or not. Only `stream` and
+  `stream_options` do not count. A parameter sent as `null` counts as left out.
+- **The messages.** All of them for the exact tier. All but the last for the semantic tier.
 
-1. Join every non-empty `message.content` with spaces into one string. If the result is
-   empty, return `(None, -1.0)` — nothing to embed. Requests that involve tools, or whose
-   content is anything but a plain string, count as empty here and bypass the cache on both
-   the read and the write path.
-2. Embed it. If embedding fails or is disabled, return `(None, -1.0)`.
-3. `KEYS nexus:cache:*` to list every entry.
-4. `GET` each key and parse the JSON. Skip the entry unless its `scope` equals the
-   request's (see [Scope](#scope)). Otherwise compute cosine similarity between the request
-   embedding and the stored one:
-   `dot(a, b) / (norm(a) * norm(b))`, in numpy.
-5. Track the single best match and its score across the entries in scope.
-6. If the best score is `>= 0.9`, parse `best_match["response"]` into a
-   `ChatCompletionResponse` and return it with the score. Otherwise return
-   `(None, highest_similarity)`.
+The semantic tier also requires:
 
-Individual malformed entries are logged and skipped rather than failing the lookup.
+- The last message has the role `user` and is not empty.
+- The numbers in it are the same, in the same order. "17 * 23" and "17 * 24" have almost the same
+  embedding, so similarity alone would mix them up.
+- Its similarity to an earlier question is at least `CACHE_SIMILARITY_THRESHOLD`.
 
-The `-1.0` sentinel is load-bearing. `gateway/main.py` only sets the
-`X-Semantic-Similarity` header on a miss when `highest_similarity > -1.0`, i.e. when a
-comparison actually happened. Reporting `-1.0000` to a caller when the cache was disabled or
-the prompt was empty would be a lie about a measurement that was never taken.
+The three chat endpoints share entries when they lead to the same internal request.
 
-## Write path
+## Requests that bypass the cache
 
-`set_cached_response(request, response)` embeds the same joined message text, and if that
-succeeds writes with `SETEX` at the 1-hour TTL:
+- Requests with `tools` or `functions`, or with a tool call or tool result in the messages.
+- Requests in which any message's content is not plain text, such as an image. `/v1/messages` and
+  `/v1/responses` turn a list of text blocks into plain text first, so those can be cached.
+- `/v1/messages` when Anthropic is the provider or one of the alias's targets.
+- `POST /v1/embeddings`.
+- Everything, if `CACHE_TTL_SECONDS` is 0.
 
-```json
-{
-  "embedding": [0.013, -0.041, "..."],
-  "response":  { "...": "the full ChatCompletionResponse, model_dump(exclude_unset=True)" },
-  "scope": {"model": "llama-3.1-8b-instant", "provider": "groq", "temperature": 0.7}
-}
-```
+A caller can also decide this per request, with the `Cache-Control` request header:
 
-A failed embedding logs a warning and skips the write entirely.
+| Header | Lookup | Store |
+|---|---|---|
+| `Cache-Control: no-cache` | no | yes, replacing the old answer |
+| `Cache-Control: no-store` | no | no |
 
-## Scope
+## What is stored
 
-A cached answer is only valid for a request that would have been sent to the same model with
-the same settings. `_scope(request)` captures that: the model, the provider, and every other
-parameter the caller set, except `messages` and `stream` (always false here). A parameter left out and one sent
-as `null` count as the same thing.
+Only an answer in which every choice ended with `finish_reason: "stop"` and has no tool calls.
+Answers that were cut off, filtered or failed are never stored.
 
-Parameters are deliberately not listed by name. Anything new is part of the scope
-automatically, so the worst case is a missed hit rather than a wrong answer.
+**Streams** are stored as well, once the last chunk was delivered, if they had one choice of plain
+text. A stream that carried anything else, such as reasoning text or logprobs, is not stored,
+because it could not be put together again faithfully. A cached answer can serve a stream and a
+normal request alike. To a stream it is sent as a few chunks, without the original timing.
 
-`gateway/main.py` fills in the default provider before the lookup, so omitting `provider` and
-naming the default explicitly share entries.
+## Response headers
 
-Entries written before scopes existed have no `scope` field. They never match, and expire
-within the hour.
-
-## The cache key
-
-`_generate_key` hashes the scope and the messages, serialised with `sort_keys=True`, with
-SHA-256:
-
-```
-nexus:cache:<sha256 hex>
-```
-
-The key does not gate retrieval, because the read path scans `nexus:cache:*`. The `scope`
-comparison does. The key's only real function is deduplicating writes for identical requests.
-
-## Disabling the cache
-
-Leave `GOOGLE_API_KEY` unset. Then:
-
-- `genai.Client()` is never constructed — important, because it raises without a key, and
-  this runs at import time, which would take the whole gateway down.
-- `_get_embedding` returns `None` immediately.
-- Both the read and write paths short-circuit on that `None`.
-- Every response reports `X-Cache: MISS` with no `X-Semantic-Similarity` header.
-- Nothing is sent to Google and nothing is written to Redis.
-
-A startup warning is logged: `GOOGLE_API_KEY is not set; semantic cache disabled (requests
-still served).`
-
-Note that `/health` still reports `cache: "ok"` in this state, because that field tracks
-Redis reachability, not whether semantic caching is switched on.
-
-## Failure behaviour
-
-The cache is an optimisation, never a hard dependency. Every failure mode degrades to a
-miss:
-
-| Failure | Result |
+| Header | Value |
 |---|---|
-| `GOOGLE_API_KEY` unset | Cache disabled, warning at startup |
-| Embedding API error | Logged, treated as a miss (read) or skipped (write) |
-| Redis unreachable | `gateway/main.py` catches the exception, logs a warning, continues to the router. The startup probe sets `/health` `cache` to `"unavailable"` |
-| Malformed cache entry | That entry is skipped; the scan continues |
-| Cached response fails to parse | Logged, treated as a miss |
+| `X-Cache` | `HIT`, `MISS`, or `BYPASS` if the cache was not asked. `BYPASS` includes `no-cache` and an unreachable Redis |
+| `X-Cache-Type` | `exact` or `semantic`, on a hit |
+| `X-Semantic-Similarity` | The best similarity found. On a semantic hit, and on a miss if there was something to compare with |
 
-## Data handling
+A hit has no `X-Provider`. In the request log it costs 0, and `saved_usd` holds what the answer
+would have cost if a price is known. A hit still counts as a request towards the caller's
+requests per minute, but its tokens do not count.
 
-**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, the message
-text of every request that can use the cache is sent to Google's `gemini-embedding-001`
-endpoint, once for the lookup and again for the write after a miss. Streams, and requests with
-tools or content parts, skip the cache and are not sent. It happens regardless of which
-provider ultimately serves the completion. A request routed to Groq or Anthropic still has its prompt embedded
-by Google.
+## How a lookup works
 
-Cached prompts and responses live in Redis, unencrypted at rest, for one hour. Redis is not
-published to the host by Docker Compose and is password-protected.
+1. `slot()` hashes the caller, scope and messages. It returns nothing if the request must bypass
+   the cache.
+2. One `GET` on `switchboard:cache:entry:<hash>` finds an identical request. Nothing is sent to
+   Google for it.
+3. Otherwise the last message is embedded with `gemini-embedding-001`, in 768 dimensions.
+4. `switchboard:cache:index:<hash>` is read. It is a sorted set of the questions asked in this one
+   context: same caller, scope, earlier messages and numbers. Each has its vector.
+5. The most similar question at or above the threshold gives the answer.
 
-## Known limitations
+The vector is kept for storing the answer, so a miss needs one embedding, not two. An index holds
+the 256 newest questions. The lookup never scans Redis.
 
-Both are tracked in [TODOS.md](TODOS.md) with full context.
+## When something fails
 
-**No caller isolation (P1).** The cache key contains no caller component, and the scan
-ignores key structure anyway. In any deployment with more than one `CLIENT_TOKENS` entry,
-caller B asking something semantically close to caller A's prompt receives A's response.
-The fix is to thread the authenticated caller through from `require_client` and scope both
-the write key and the scan to `nexus:cache:{caller_hash}:*`.
+The cache never fails a request.
 
-**The lookup scans the whole keyspace (P2).** `KEYS` plus one `GET` per entry plus a numpy
-cosine per entry, on every request. That is O(cache size) round trips and O(cache size)
-computation before routing can even begin, and `KEYS` blocks the entire Redis server for the
-duration of the scan. Cost grows silently as the cache fills. Two increments are proposed:
-swap `KEYS` for `SCAN` (removes the server-blocking behaviour, two lines), then move to
-Redis Stack with a real vector index (removes the O(N) fetch-and-compare).
+| Failure | What happens |
+|---|---|
+| Redis is unreachable | An error is logged, and requests go on with `X-Cache: BYPASS`. Redis is left alone for 5 seconds, so not every request waits for a timeout (0.5 s to connect, 1 s to answer) |
+| Google does not answer within 5 seconds | The semantic tier pauses for 30 seconds. Exact matches still work |
+| Google returns an error | This request is treated as a miss, and the answer is stored for exact matches only |
+| An entry cannot be read | It is ignored with a warning |
+| Redis evicted an entry early | It is a miss, and the question is removed from its index |
 
-Namespacing the scan per caller would shrink it, so the two items are cheaper done together.
+`/health` and `GET /admin/cache` show whether Redis is reachable.
+
+## Tuning
+
+| Setting | Default | Effect |
+|---|---|---|
+| `CACHE_TTL_SECONDS` | `3600` | How long an answer is kept. `0` turns the cache off |
+| `CACHE_SIMILARITY_THRESHOLD` | `0.9` | How alike two questions must be, from 0 to 1 |
+| `GOOGLE_API_KEY` | empty | Turns the semantic tier on |
+
+A lower threshold gives more hits and more wrong ones. A wrong hit is silent: the caller gets a
+plausible answer to another question. The default was not measured against live embeddings of the
+current format, so check it with your own prompts. The `X-Semantic-Similarity` header on misses
+shows how close they came. To keep exact matches only, leave `GOOGLE_API_KEY` empty.
+
+A new value applies after a restart. Entries stored earlier keep their old lifetime.
+
+Docker Compose limits Redis to 512 MB and drops the least recently used entries beyond that.
+
+## Clearing
+
+```bash
+curl -X DELETE http://localhost:8000/admin/cache -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+This deletes every answer, for all callers, and returns how many there were. It is 503 if Redis is
+down. Other data in the same Redis is not touched. To replace one answer, repeat that request with
+`Cache-Control: no-cache`.
+
+## Privacy
+
+With `GOOGLE_API_KEY` set, the last user message of a cacheable request is sent to Google whenever
+there is no exact match, whichever provider answers the request. Earlier messages and the answer
+are not sent. A request with `Cache-Control: no-store` sends nothing to Google for the cache.
+
+Answers are stored in Redis unencrypted, together with the vectors of questions. The questions
+themselves are stored only as hashes. Compose protects Redis with a password and does not publish
+its port.

@@ -1,134 +1,191 @@
 # Authentication
 
-All of this lives in `gateway/auth.py`. It is a deliberately small module: two token sets,
-two dependencies, and one rule connecting them.
+Tokens are checked in `gateway/auth.py`. Limits are checked in `gateway/limits.py`.
 
-## Why a separate module
+## Three kinds of token
 
-`gateway/main.py` imports `admin_router` from `gateway/admin.py`. If the guard lived in
-`main.py`, then `admin.py` importing it would be a circular import. So the guard lives in a
-third module that both can depend on.
+| Token | Where it comes from | Opens | Limits |
+|---|---|---|---|
+| Admin token | `ADMIN_TOKENS` in the environment | Everything: `/admin/*`, `/metrics`, `/openapi.json` and `/v1/*` | none |
+| Environment client token | `CLIENT_TOKENS` in the environment | `/v1/*` | none |
+| Database client token | `POST /admin/clients`, or the Clients tab of the dashboard | `/v1/*` | Expiry, requests and tokens per minute, a budget, allowed models. All optional |
 
-## The two scopes
+Admin tokens also work on `/v1/*`, so that the dashboard's Playground needs only one token. A client
+token never opens an admin route. `require_admin` looks at `ADMIN_TOKENS` only.
 
-| Setting | Guards | Dependency |
-|---|---|---|
-| `ADMIN_TOKENS` | `/admin/*`, `/openapi.json`, `/metrics` | `require_admin` |
-| `CLIENT_TOKENS` | `/v1/*` | `require_client` |
-
-**Admin is a superset of client.** `require_client` accepts `CLIENT_TOKENS | ADMIN_TOKENS`
-(`gateway/auth.py`). The reverse is not true: a client token is rejected by
-`require_admin`, so a client can never read or modify your provider keys.
-
-The superset rule exists so the admin dashboard can hold a single credential and still use
-its test-chat panel, which calls `/v1/chat/completions`.
+Give each application its own database token. You can then limit it, see what it costs, and revoke it
+without touching the others.
 
 ```
-Authorization: Bearer <token>
+Authorization: Bearer <token>        (on /v1/*, x-api-key: <token> if there is no Authorization)
           |
           v
-  _extract_bearer()  --> absent / not "Bearer x" / empty --> 401
+  missing or malformed  ------------------------------------------>  401
           |
           v
-  require_admin    token in ADMIN                --> pass, else 403
-  require_client   token in CLIENT union ADMIN   --> pass, else 403
+  require_admin    in ADMIN_TOKENS                      --> pass, else 403
+  require_client   in ADMIN_TOKENS or CLIENT_TOKENS     --> pass
+                   in client_keys, enabled, not expired --> pass, else 403
+                   the database cannot be asked         --> 503
 ```
-
-## Token parsing
-
-`_parse_tokens(raw)` splits on commas, strips surrounding whitespace, drops empty entries,
-and collapses duplicates into a `frozenset`. `""` becomes `frozenset()`, which is what makes
-the startup validation below able to detect an unset variable.
-
-Both sets are parsed **once at import** (`gateway/auth.py`), never per request. The
-consequence is that changing `ADMIN_TOKENS` or `CLIENT_TOKENS` requires a restart.
-
-## Fail-closed startup
-
-`validate_auth_config()` runs at import (`gateway/auth.py`) and raises `RuntimeError` if
-either token set is empty:
-
-```
-ADMIN_TOKENS and CLIENT_TOKENS not set. The gateway refuses to start without
-authentication configured. Run ./setup.sh to generate tokens, or generate one
-yourself with: python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-An unset token must never silently mean "no authentication". This mirrors the
-`ENCRYPTION_KEY` contract in `core/key_manager.py` — one rule for every required secret.
-
-It runs at **import** rather than in the FastAPI lifespan for a testability reason: httpx's
-`ASGITransport` does not run lifespan, so a lifespan check would leave the fail-closed
-behaviour untested by the API test suite. Import time is still startup.
-
-The function takes optional `admin_tokens` / `client_tokens` arguments so it can be tested
-directly without reloading the module.
-
-## Constant-time comparison
-
-```python
-def _token_matches(provided: str, allowed: frozenset) -> bool:
-    matched = False
-    for token in allowed:
-        if secrets.compare_digest(provided, token):
-            matched = True
-    return matched
-```
-
-Two things are deliberate here. `provided in allowed` would be a plain hash lookup and is
-not constant-time, and `compare_digest` cannot take a set — hence the loop. And the loop
-does **not** early-exit on a match, so the time taken does not reveal the position of the
-matching token within the set.
 
 ## Status codes
 
-| Code | Condition | Response |
+| Code | Condition | Detail |
 |---|---|---|
-| 401 | Header absent, not `Bearer <x>`, or the token part is empty | `detail` explains the expected format; includes `WWW-Authenticate: Bearer` |
-| 403 | Well-formed bearer token that is not in the allowed set | `{"detail": "Invalid credentials"}` |
+| 401 | No token, not `Bearer <x>`, or an empty token | Explains the expected format and sends `WWW-Authenticate: Bearer` |
+| 403 | The token is unknown, disabled or expired. Or a client token on an admin route | `Invalid credentials`. It does not say which |
+| 503 | The database could not look up the token | `Could not verify credentials`. Environment tokens are checked first and keep working |
 
-The distinction is meaningful: 401 says "you did not authenticate", 403 says "you did, and
-you are not allowed". Rejected tokens are logged at warning level with the scope name, never
-with the token value.
+A rejected token is logged as a warning, with its kind and never with its value.
 
-## The unauthenticated surface
+`x-api-key` is used only if there is no `Authorization` header at all. With a malformed
+`Authorization` header the answer is 401, whatever `x-api-key` says.
 
-Exactly two routes:
+## Environment tokens
 
-- `GET /health` — intentional. Docker healthchecks and orchestration depend on it, and it
-  discloses only a version string and a Redis reachability flag.
-- `GET /docs` — a static Swagger shell containing no data. A browser navigating to a URL
-  cannot send an `Authorization` header, so guarding the page itself would make it
-  unloadable. Everything of value is behind `/openapi.json`, which is admin-guarded.
+Both settings hold a comma-separated list. Spaces, empty entries and duplicates are dropped. They
+are read once, when the gateway starts, so a change needs a restart.
 
-## Rotating a token
+**The gateway refuses to start if either list is empty.** `validate_auth_config()` raises when
+`gateway/auth.py` is imported. A missing token must never mean "no authentication". The check is not
+in FastAPI's startup hook, because the test client does not run that hook.
 
-Both settings are comma-separated lists specifically to make this a no-downtime operation:
+Tokens are compared in constant time, and every token in the list is compared even after a match. So
+the time an answer takes does not tell which token matched.
 
-1. Append a newly generated token: `ADMIN_TOKENS=old_token,new_token`.
-2. Restart the gateway. Both are now accepted. With Compose use `docker compose up -d`, because
+### Rotating one
+
+1. Append a new token: `ADMIN_TOKENS=old_token,new_token`.
+2. Restart the gateway. Both now work. With Compose use `docker compose up -d`, because
    `docker compose restart` keeps the old environment.
-3. Migrate callers to the new token.
+3. Move callers to the new token.
 4. Remove the old one and restart again.
 
-Generate tokens with:
+Generate a token with:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-If you rotate `ADMIN_TOKENS`, also update `prometheus/scrape_token`, which holds the first
-entry — otherwise Prometheus scrapes start returning 403 once the old token is removed.
-Re-running `./setup.sh` rewrites it.
+`prometheus/scrape_token` holds the first entry of `ADMIN_TOKENS`. Update it when you rotate, or
+Prometheus gets 403 once the old token is gone. Running `./setup.sh` again rewrites it.
+
+## Database client tokens
+
+Create one:
+
+```bash
+curl http://localhost:8000/admin/clients \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "support-bot", "rpm_limit": 60, "budget_usd": 25, "allowed_models": ["fast"]}'
+```
+
+The answer holds the token, `sb-` followed by 43 random characters. **It is shown once.** The
+database keeps only its SHA-256 hash and its first 8 characters, so that you can recognise it. A
+lost token cannot be recovered. Create a new one.
+
+The token is looked up on every request. Disabling, deleting or changing a client therefore applies
+from its next request on. A request that is already running is not stopped. `last_used_at` is
+written at most once a minute.
+
+All fields and their valid ranges are in the [API reference](api-reference.md#client-tokens).
+
+## Limits and budgets
+
+`limits.check` runs after the model has been settled and before the cache is asked. So a cached
+answer also counts as a request, and is also refused once a budget is spent. The checks run in this
+order:
+
+| Check | Refused with |
+|---|---|
+| `allowed_models` | 403, code `model_not_allowed` |
+| Fields that steer the provider | 400, `param` names the field |
+| The model has a price (only with a budget) | 403, code `model_not_priced` |
+| `budget_usd` is spent | 429, code `insufficient_quota`, no `Retry-After` |
+| Running requests may use up the rest of the budget | 429, code `rate_limit_exceeded`, `Retry-After: 1` |
+| `rpm_limit` and `tpm_limit` | 429, code `rate_limit_exceeded`, with `Retry-After` |
+
+They apply to chat completions, responses, messages and embeddings. `/v1/models` and
+`/v1/messages/count_tokens` use up no limit.
+
+### Allowed models
+
+Each entry is a pattern with the wildcards `*`, `?` and `[...]`. Case matters.
+
+- **An entry with a slash always names the provider first.** `groq/*` allows every model of Groq.
+  Groq's model `openai/gpt-oss-120b` must be written `groq/openai/gpt-oss-120b`.
+- An entry without a slash is compared with the model name alone, on any provider. `gemini-*` allows
+  every model whose name starts that way.
+- An alias is compared by its own name. Allowing the alias allows all of its targets, even if they
+  are not in the list. Allowing only the targets does not allow the alias.
+- An empty list or `null` allows everything.
+
+### Fields that steer the provider
+
+Some providers let a request name other models or a dearer service. A token with a budget or a model
+list may therefore not send `models`, `route` or `speed`, nor a `service_tier` other than `auto`,
+`default`, `flex` or `standard_only`. Tokens with neither may.
+
+### Requests per minute
+
+Counts the requests that were let through in the last 60 seconds, not in a calendar minute. Refused
+requests do not count. Requests that failed at the provider do.
+
+### Tokens per minute
+
+Counts prompt and reply tokens of requests that finished in the last 60 seconds. Cache hits add no
+tokens. While a request runs, an estimate is held for it: its prompt, at 4 bytes per token, plus its
+`max_tokens`, but at most 1000 tokens per reply. `n` multiplies the reply part.
+
+- A request is refused if the tokens counted and held so far have reached the limit. Its own size is
+  not compared with the limit. A single large request can therefore pass it, and the next ones wait.
+- Images and files are not part of the estimate.
+
+### Budgets
+
+`budget_usd` limits what a token may cost per `budget_period`. A `day` starts at midnight UTC, a
+`month` on the first of the month, UTC. Changing the period or the amount applies at once to what
+was already spent. The sum comes from the [request log](observability.md#request-log).
+
+- **Every model must have a price.** Otherwise the budget could be avoided by choosing a model whose
+  cost is unknown. For an alias, every target needs one. Add prices with `PUT /admin/prices`.
+- A cost is fixed when the request ends. Changing a price later does not change what was spent.
+- **A budget can be overshot.** While a request runs, its estimated cost is held, so many requests at
+  once pass the budget only by a little. But no one knows a reply's length in advance: at most 1000
+  tokens are held per reply, and longer replies cost more than that. Images are not estimated
+  either.
+- A request is let through as long as less than the budget is spent and held. Its own estimate is
+  not added first, so the last request may pass the line.
+- If a stream is cut off before the provider reported its usage, tokens are estimated at 4 bytes
+  each and charged. Hanging up early does not make an answer free.
+- Cache hits cost nothing. Refused requests cost nothing.
+- If a provider answers without reporting usage, and not as a stream, the cost is unknown and does
+  not count.
+- Costs come from your price table, not from the provider's invoice. Prices that depend on the
+  prompt's length are not modelled.
+
+### Where the limits live
+
+The minute windows and the held estimates are in the memory of the process. They start empty after a
+restart, and two processes would each allow the full limit. Run one process. Budgets are summed from
+the database and survive a restart.
+
+## Routes without a token
+
+- `GET /health`: healthchecks depend on it. It shows a version and whether Redis answers.
+- `GET /ready`: for orchestration. It shows only whether the database answers.
+- `GET /docs`: an empty Swagger page. A browser cannot send a token when it opens a page, so the page
+  is open and the schema behind it, `/openapi.json`, is not.
+
+Two checks run before any token is looked at (`RequestGuard` in `gateway/main.py`): a body over 32 MB
+gets 413, and an unknown HTTP method gets 405.
 
 ## Known gaps
 
-- **No per-caller rate limiting.** Authentication answers "may you call this?" but not
-  "how much?". A valid client token can consume your entire provider quota. Tracked in
-  [TODOS.md](TODOS.md) at P2.
-- **The semantic cache is not caller-isolated.** With more than one `CLIENT_TOKENS` entry,
-  caller B can receive a response cached for caller A. Tracked in [TODOS.md](TODOS.md)
-  at P1; see [caching.md](caching.md).
-- **Prometheus holds a full admin credential.** `/metrics` reuses the admin scope rather
-  than having a metrics-only one, so the Prometheus container can also call `/admin/*`. The
-  suggested fix, noted in a comment beside the route in `gateway/main.py`, is a `METRICS_TOKENS` scope.
+- **Prometheus holds an admin token.** `/metrics` has no token of its own, so the Prometheus
+  container could also call `/admin/*`. A comment beside the route in `gateway/main.py` suggests a
+  separate `METRICS_TOKENS` setting.
+- **Admin tokens have no names or limits.** Every admin can do everything. The request log tells them
+  apart only by the start of a hash, such as `admin-1f3a`.
+- Open work is tracked in [TODOS.md](TODOS.md).
