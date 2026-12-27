@@ -1,5 +1,5 @@
 from fastapi import Depends, FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.openapi.utils import get_openapi
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,18 +9,21 @@ import logging
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from core import http, request_log
-from core.config import settings
-from core.database import init_db, cleanup_old_buckets
-from core.key_manager import key_manager
+from core.config import settings, unknown_settings
+from core.database import cleanup_old_buckets, close_db, get_db, init_db
+from core.key_manager import encrypt_key, key_manager
+from core.log_format import setup_logging
 from core.metrics import ACTIVE_KEYS
-from gateway import admin_analytics, admin_cache, admin_clients, admin_routing, messages, models
-from gateway.admin import admin_router
-from gateway.auth import require_admin
-from gateway.completions import cache, completions_router, router
-from gateway.errors import GatewayError
 
-# Setup logging
-logging.basicConfig(level=logging.INFO)
+# Before the imports below, because the cache already logs while it is imported.
+setup_logging(settings.LOG_FORMAT)
+
+from gateway import admin_analytics, admin_cache, admin_clients, admin_routing, messages, models  # noqa: E402
+from gateway.admin import admin_router  # noqa: E402
+from gateway.auth import require_admin  # noqa: E402
+from gateway.completions import cache, completions_router, router  # noqa: E402
+from gateway.errors import GatewayError  # noqa: E402
+
 logger = logging.getLogger("switchboard.gateway")
 
 # The VERSION file is the single source of truth for the release number: it is
@@ -37,7 +40,14 @@ except OSError:  # pragma: no cover - only reachable on a broken install
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Startup: init DB, seed keys, probe Redis, update gauge."""
+    """Startup: check settings, init DB, seed keys, probe Redis, update gauge."""
+    for warning in unknown_settings():
+        logger.warning(warning)
+    # Not fatal here, but without this the first sign is a 500 when a key is added.
+    try:
+        encrypt_key("")
+    except (RuntimeError, ValueError) as e:
+        logger.error("ENCRYPTION_KEY is unusable, so provider keys cannot be stored or read: %s", e)
     await init_db()
     await key_manager.seed_from_env()
     # Not fatal: a custom default can only be added while the gateway is running.
@@ -68,6 +78,7 @@ async def lifespan(app: FastAPI):
     sweeper_task.cancel()
     cleanup_task.cancel()
     await http.close()
+    await close_db()
     logger.info("Switchboard gateway shutting down.")
 
 
@@ -239,14 +250,30 @@ app.include_router(completions_router)
 @app.get("/health")
 async def health_check():
     """
-    Intentionally unauthenticated: healthchecks and orchestration depend on it.
-    The only other open route is the empty /docs shell.
+    Liveness. Unauthenticated, as are /ready and the empty /docs shell, because
+    orchestration depends on it.
 
     Always returns HTTP 200 so a degraded cache does not fail the healthcheck.
     The `cache` field is how a human or a monitor sees that Redis is down —
     previously that state was completely invisible.
     """
     return {"status": "ok", "version": VERSION, "cache": await cache.status()}
+
+
+@app.get("/ready")
+async def readiness_check():
+    """
+    Readiness: 503 unless the database answers. Redis is optional, so it does not count.
+    Unauthenticated, hence no detail in the body; the reason is in the log.
+    """
+    try:
+        db = await get_db()
+        # Not `SELECT 1`, which never touches the file.
+        await db.execute_fetchall("SELECT count(*) FROM sqlite_master")
+    except Exception as e:
+        logger.error("Not ready, the database does not answer: %r", e)
+        return JSONResponse({"status": "unavailable"}, status_code=503)
+    return {"status": "ok"}
 
 
 if __name__ == "__main__":

@@ -420,3 +420,22 @@ async def test_providers_share_one_client_without_cookies(admin_client, provider
     await _chat(admin_client, "llama", stream=True)
     assert http.client() is shared
     assert cookies == [None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message, status, still_enabled", [
+    ("API key not valid. Please pass a valid API key.", 200, False),
+    ("Unknown model 'API key not valid'", 400, True),  # quotes the caller
+])
+async def test_googles_400_for_a_bad_key_moves_to_the_next_key(
+    admin_client, providers, message, status, still_enabled
+):
+    first, _ = [await key_manager.add_key("google", k) for k in ("a", "b")]
+    rejection = httpx.Response(400, json=[{"error": {"code": 400, "message": message}}])
+    providers["google"] = lambda request: (
+        rejection if request.headers["authorization"] == "Bearer a" else _answer(request))
+    response = await admin_client.post(
+        "/v1/chat/completions", json={"model": "google/gemini", "messages": MESSAGES})
+    assert response.status_code == status
+    [key] = [k for k in await key_manager.list_keys() if k["id"] == first]
+    assert bool(key["is_enabled"]) is still_enabled

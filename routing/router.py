@@ -362,4 +362,16 @@ class Router:
 
 def _status(error: Exception) -> int:
     """The HTTP status a provider answered with, or 0 if it did not answer."""
-    return error.response.status_code if isinstance(error, httpx.HTTPStatusError) else 0
+    if not isinstance(error, httpx.HTTPStatusError):
+        return 0
+    response = error.response
+    # Google says 400 to an invalid key. The start of the message is compared, not a
+    # substring, so that no caller can get a key disabled by having its own text quoted.
+    if (
+        response.status_code == 400
+        and response.request.url.host == "generativelanguage.googleapis.com"
+        and str(GatewayError.from_upstream(response).error["message"])
+        .startswith("API key not valid")
+    ):
+        return 401
+    return response.status_code

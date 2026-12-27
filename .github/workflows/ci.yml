@@ -54,6 +54,18 @@ jobs:
         # bad marker in that tier should still fail the build rather than hide.
         run: pytest -m integration --collect-only -q
 
+      # Files that no test imports.
+      - name: Scripts parse
+        run: |
+          python -m compileall -q cache core gateway providers routing scripts
+          for f in setup.sh scripts/*.sh; do bash -n "$f"; done
+          sh -n docker-entrypoint.sh
+
+      # A real gateway and a pretend provider, end to end. Any failed request fails the
+      # step. The numbers mean nothing on a shared runner, so there is no threshold.
+      - name: Benchmark runs
+        run: python scripts/benchmark.py --requests 50 --concurrency 1 5
+
   docs-drift:
     name: docs consistency
     runs-on: ubuntu-latest
@@ -146,3 +158,17 @@ jobs:
             exit 1
           fi
           echo "confirmed: no .env in the image"
+
+      - name: Gateway runs without root, on new and existing volumes
+        run: ./scripts/test-container.sh switchboard-ci:${{ github.sha }}
+
+      # The compose file has its own ways to break: the Redis healthcheck, the dropped
+      # capabilities, a setting that is not passed on.
+      - name: Compose stack starts and is hardened
+        run: |
+          for name in ENCRYPTION_KEY ADMIN_TOKENS CLIENT_TOKENS REDIS_PASSWORD GRAFANA_ADMIN_PASSWORD; do
+            echo "$name=$(openssl rand -base64 32 | tr '+/' '-_')" >> .env
+          done
+          sed -n 's/^ADMIN_TOKENS=//p' .env > prometheus/scrape_token
+          docker compose up -d --build --wait --wait-timeout 180 gateway || { docker compose logs; exit 1; }
+          ./scripts/verify-hardening.sh || { docker compose logs gateway; exit 1; }
