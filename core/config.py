@@ -55,6 +55,9 @@ class Settings(BaseSettings):
 
     LOG_FORMAT: Literal["text", "json"] = "text"
 
+    # Where core/alerts.py posts {"text": ...}. Empty = no alerts.
+    ALERT_WEBHOOK_URL: str = Field("", pattern=r"^(https?://[^\s/]\S*)?$")
+
     # Extras are allowed because .env also configures docker compose; the ones nobody
     # reads are reported by unknown_settings(). Rejected values are not echoed, in case
     # a secret was pasted on the wrong line.

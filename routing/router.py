@@ -18,6 +18,7 @@ from typing import Any, AsyncIterator, Callable
 import anyio
 import httpx
 
+from core import alerts
 from core.schemas import ChatCompletionRequest, ProviderResult, RouteTrace
 from core.key_manager import key_manager, parse_retry_after
 from core.database import list_custom_providers, record_usage
@@ -166,6 +167,7 @@ class Router:
                     api_key, key_id = next(keys, (None, None))
                     if key_id is None:
                         if not called:
+                            await self._alert_if_keyless(provider_name)
                             errors.append(GatewayError(
                                 503, f"No usable API key for provider '{provider_name}'. "
                                 "Add or enable one.", "provider_unavailable",
@@ -327,6 +329,11 @@ class Router:
         if status == 401:
             logger.warning(f"Key id={key_id} got 401 — invalid key, disabling and trying next")
             await key_manager.toggle_key(key_id, enabled=False)
+            alerts.send(
+                f"key:{key_id}", f'Key {key_id} of provider "{provider_name}" was disabled, '
+                "because the provider refused it (401). Replace it in the dashboard.",
+            )
+            await self._alert_if_keyless(provider_name)
             self._count(provider_name, key_id, "auth_error")
             return True
         if status >= 500:
@@ -340,6 +347,22 @@ class Router:
         # Such as an unknown model or a prompt too large for this one. Every key would get
         # the same answer, but another provider may not mind.
         return False
+
+    @staticmethod
+    async def _alert_if_keyless(provider_name: str) -> None:
+        if not settings.ALERT_WEBHOOK_URL:
+            return
+        try:
+            # Only if it has keys at all: callers can name a provider nobody has set up.
+            if await key_manager.list_keys(provider_name) and not next(
+                await key_manager.get_keys(provider_name), None
+            ):
+                alerts.send(
+                    f"keyless:{provider_name}", f'Provider "{provider_name}" has no usable key '
+                    "left. Requests to it fail until you add or enable one.",
+                )
+        except Exception as e:
+            logger.warning(f"Could not check the keys of {provider_name} for an alert: {e!r}")
 
     @staticmethod
     def _count(provider_name: str, key_id: int, status: str) -> None:
