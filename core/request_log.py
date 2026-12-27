@@ -62,6 +62,7 @@ async def record(entry: RequestRecord) -> None:
             "cost_usd": cost,
             "saved_usd": saved,
             "model": entry.model[:200],  # whatever the caller sent, however long
+            "provider_model": (entry.provider_model or "")[:200] or None,
             "error": redact(entry.error) if entry.error else None,
         }
         db = await get_db()

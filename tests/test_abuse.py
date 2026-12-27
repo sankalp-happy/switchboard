@@ -1,0 +1,178 @@
+"""What a hostile or careless caller must not be able to do to the gateway or its limits."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from core import pricing
+from core.database import get_db
+from core.key_manager import key_manager
+from gateway import limits
+from gateway.auth import Caller
+from gateway.completions import ChunkStream, RequestLog
+from gateway.errors import GatewayError
+from gateway.main import MAX_BODY_BYTES, app
+from tests.test_clients import CHAT, _chat, _create, _request, admin, clock  # noqa: F401
+
+
+def _chunk(text: str, finish=None) -> str:
+    choice = {"index": 0, "delta": {"content": text}, "finish_reason": finish}
+    return f"data: {json.dumps({'id': 'x', 'choices': [choice]})}\n\n"
+
+
+@pytest.mark.asyncio
+async def test_hanging_up_on_a_stream_does_not_make_it_free(admin, mock_upstream):  # noqa: F811
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                yield _chunk("word" * 100).encode()
+                await asyncio.sleep(0)
+
+    mock_upstream(lambda _: httpx.Response(200, stream=Endless()))
+    await pricing.set_price("groq", "llama", 1, 1)
+    client = await _create(admin, budget_usd=1.0, tpm_limit=5000)
+
+    body = json.dumps({**CHAT, "stream": True}).encode()
+    sent, asked = 0, False
+
+    async def receive():
+        nonlocal asked
+        if not asked:
+            asked = True
+            return {"type": "http.request", "body": body}
+        while sent < 2000:
+            await asyncio.sleep(0)
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        nonlocal sent
+        sent += len(message.get("body", b""))
+
+    scope = {
+        "type": "http", "method": "POST", "path": "/v1/chat/completions", "raw_path": b"",
+        "query_string": b"", "http_version": "1.1", "scheme": "http", "asgi": {"version": "3.0"},
+        "headers": [(b"authorization", f"Bearer {client['token']}".encode()),
+                    (b"content-type", b"application/json")],
+    }
+
+    await asyncio.wait_for(app(scope, receive, send), 10)
+
+    db = await get_db()
+    [row] = await (await db.execute("SELECT * FROM request_log")).fetchall()
+    assert (row["status"], row["usage_estimated"]) == ("cancelled", 1)
+    assert row["prompt_tokens"] == 1 and row["completion_tokens"] >= 100
+    assert row["cost_usd"] > 0
+    assert limits._tokens[f"key:{client['id']}"].total == row["prompt_tokens"] + row["completion_tokens"]
+    assert not limits._held
+
+
+@pytest.mark.asyncio
+async def test_a_burst_cannot_spend_a_budget_many_times(admin, mock_upstream):  # noqa: F811
+    calls = 0
+
+    async def slow(_):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={
+            "id": "x", "created": 1, "model": "llama", "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+
+    mock_upstream(slow)
+    await pricing.set_price("groq", "llama", 0, 10)  # 1000 tokens are $0.01
+    for fields in ({"budget_usd": 0.03}, {"tpm_limit": 2500}):
+        calls = 0
+        client = await _create(admin, **fields)
+        answers = await asyncio.gather(*(_chat(client) for _ in range(20)))
+        assert calls == 3, fields
+        refused = [a for a in answers if a.status_code == 429]
+        assert len(refused) == 17 and refused[0].headers["Retry-After"] == "1"
+        assert (await _chat(client)).status_code == 200  # what was held is free again
+    assert not limits._held
+
+
+@pytest.mark.asyncio
+async def test_a_budget_covers_only_models_with_a_price(admin):  # noqa: F811
+    await pricing.set_price("groq", "llama", 1, 1)
+    client = await _create(admin, budget_usd=1.0)
+    assert (await _chat(client)).status_code == 200
+    refused = await _chat(client, model="models/llama")
+    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "model_not_priced")
+
+    await admin.put("/admin/routes/mixed", json={"targets": [
+        {"provider": "groq", "model": "llama"}, {"provider": "groq", "model": "free"}]})
+    assert (await _chat(client, model="mixed", provider=None)).status_code == 403
+    assert (await _chat(await _create(admin), model="free")).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field, value, allowed", [
+    ("models", ["other"], False), ("route", "fallback", False),
+    ("service_tier", "priority", False), ("service_tier", "auto", True), ("models", None, True),
+])
+async def test_restricted_tokens_cannot_steer_the_provider(clock, field, value, allowed):  # noqa: F811
+    request = _request().model_copy(update={field: value})
+    request.__pydantic_extra__ = {field: value}
+    await limits.check(Caller(id="key:1", name="x"), request)
+    restricted = Caller(id="key:2", name="x", allowed_models=("llama",))
+    if allowed:
+        return await limits.check(restricted, request)
+    with pytest.raises(GatewayError) as refused:
+        await limits.check(restricted, request)
+    assert (refused.value.status, refused.value.error["param"]) == (400, field)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_a_huge_body_is_refused_without_a_token(raw_client, chunked):
+    async def chunks():
+        for _ in range(MAX_BODY_BYTES // 2**20 + 1):
+            yield b" " * 2**20
+
+    body = chunks() if chunked else b" " * (MAX_BODY_BYTES + 1)
+    response = await raw_client.post(
+        "/v1/chat/completions", content=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_made_up_methods_leave_no_metrics(admin_client):
+    assert (await admin_client.request("BREW", "/health")).status_code == 405
+    assert "BREW" not in (await admin_client.get("/metrics")).text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, stream", [(500, False), (403, False), (500, True)])
+async def test_errors_name_neither_keys_nor_internal_addresses(
+    client_scope_client, mock_upstream, status, stream
+):
+    await key_manager.add_key("groq", "gsk-secret0")
+    mock_upstream(lambda r: httpx.Response(
+        status, json={"error": {"message": f"bad: {r.headers['authorization']}"}}))
+    response = await client_scope_client.post("/v1/chat/completions", json={**CHAT, "stream": stream})
+    assert response.status_code == (502 if status == 500 else status)
+    assert "secret0" not in response.text and "api.groq.com" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_odd_input_is_a_client_error(client_scope_client, mock_upstream):
+    await key_manager.add_key("groq", "k")
+    mock_upstream(lambda _: httpx.Response(200, json={"data": []}))
+    response = await client_scope_client.post(
+        "/v1/embeddings", json={"model": "groq/e", "input": "x", "messages": [], "n": 500})
+    assert response.status_code == 200
+    long_name = await client_scope_client.post("/v1/chat/completions", json={**CHAT, "model": "m" * 201})
+    assert long_name.status_code == 422
+    for path, extra in (("/v1/messages", {"max_tokens": 5}), ("/v1/messages/count_tokens", {})):
+        body = {"model": "m" * 201, "messages": CHAT["messages"], **extra}
+        assert (await client_scope_client.post(path, json=body)).status_code in (400, 422)
+
+
+def test_text_of_every_kind_is_counted():
+    log = RequestLog(_request(), Caller(id="x", name="x"), "/", None)
+    stream = ChunkStream({}, None, log)
+    stream._add({"choices": [{"delta": {"role": "assistant", "reasoning": "abc", "tool_calls": [
+        {"index": 0, "id": "skipped", "type": "function", "function": {"arguments": "é"}}]}}]})
+    assert log.received_bytes == 5

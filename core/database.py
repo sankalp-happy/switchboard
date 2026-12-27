@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS request_log (
     cache TEXT NOT NULL,                          -- HIT | MISS | BYPASS
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_estimated INTEGER NOT NULL DEFAULT 0,   -- 1 = the provider never reported it
     cost_usd REAL,                                -- NULL = no price known
     saved_usd REAL,                               -- what a cache hit would have cost
     latency_ms REAL NOT NULL,

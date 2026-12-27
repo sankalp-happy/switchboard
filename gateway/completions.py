@@ -64,6 +64,9 @@ class RequestLog:
         self.http_status = 200
         self.error: str | None = None
         self.ttft_ms: float | None = None
+        self.held = None  # what limits.check set aside for this request
+        self.received_bytes = 0  # of a stream's text, whatever part of the answer it is
+        self._request = request
         self._written = False
 
     def elapsed_ms(self) -> float:
@@ -80,6 +83,13 @@ class RequestLog:
         usage = self.trace.usage
         prompt = usage.get("prompt_tokens") or 0
         completion = usage.get("completion_tokens") or 0
+        estimated = False
+        if self.received_bytes and self.cache != "HIT" and not (prompt and completion):
+            # Usage comes last in a stream. Without this, hanging up before it would be a way
+            # to read answers that no budget or limit ever counts.
+            estimated = True
+            prompt = prompt or limits.prompt_estimate(self._request)
+            completion = completion or limits.estimate_tokens(self.received_bytes)
         if self.cache != "HIT":
             limits.settle(self.caller, prompt + completion)
         # Shielded: when a client disconnects this runs inside a scope that is already
@@ -102,11 +112,14 @@ class RequestLog:
                 cache=self.cache,
                 prompt_tokens=prompt,
                 completion_tokens=completion,
+                usage_estimated=estimated,
                 latency_ms=self.elapsed_ms(),
                 ttft_ms=self.ttft_ms,
                 attempts=self.trace.attempts,
                 error=self.error,
             ))
+        # Last, so that at no moment is the request in neither sum.
+        limits.release(self.caller, self.held)
 
 
 class ChunkStream:
@@ -123,15 +136,21 @@ class ChunkStream:
 
     async def __aiter__(self) -> AsyncIterator[dict]:
         try:
-            self._answer.add(self._first)
+            self._add(self._first)
             yield self._first
             async for chunk in self._chunks:
-                self._answer.add(chunk)
+                self._add(chunk)
                 yield chunk
             self._log.status = "success"
         except Exception as e:
             self._log.fail(e, 200)
             raise
+
+    def _add(self, chunk: dict) -> None:
+        self._answer.add(chunk)
+        self._log.received_bytes += sum(
+            _text_bytes(choice.get("delta")) for choice in chunk.get("choices") or ()
+        )
 
     async def aclose(self) -> None:
         try:
@@ -146,6 +165,15 @@ class ChunkStream:
                     await store(self._answer.response(self._log.trace.usage))
                 except Exception as e:  # say, usage in a shape only the client understands
                     logger.warning("Could not cache a streamed answer: %s", type(e).__name__)
+
+
+def _text_bytes(value) -> int:
+    """All the text in a delta: content, reasoning, and the arguments of tool calls."""
+    if isinstance(value, str):
+        return len(value.encode("utf-8", "replace"))
+    if isinstance(value, dict):
+        return sum(_text_bytes(v) for k, v in value.items() if k not in ("role", "type", "id"))
+    return sum(map(_text_bytes, value)) if isinstance(value, list) else 0
 
 
 class _StreamedAnswer:
@@ -271,7 +299,7 @@ def _as_gateway_error(e: Exception) -> GatewayError:
         # Only a 4xx gets here, and only if no other key or target could answer.
         return GatewayError.from_upstream(e.response)
     logger.error("Provider request failed: %s", e)
-    return GatewayError(502, f"Bad Gateway: {e}", "upstream_error")
+    return GatewayError(502, f"Bad Gateway: {request_log.redact(str(e))}", "upstream_error")
 
 
 async def _complete(
@@ -280,7 +308,7 @@ async def _complete(
     # Settles which provider and model are meant, so that two spellings of the same
     # request are the same request to the limits and the cache.
     route = await router.prepare(request)
-    await limits.check(caller, request)
+    log.held = await limits.check(caller, request, route)
 
     # Taken now because routing may rewrite the request. None: it cannot be cached.
     slot = cache.slot(request, caller.id, route)
@@ -411,7 +439,8 @@ async def _openai_events(chunks: ChunkStream) -> AsyncIterator[str]:
         yield "data: [DONE]\n\n"
     except Exception as e:
         logger.error("Provider stream failed after it started: %r", e)
-        message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
+        reason = request_log.redact(str(e) or repr(e))
+        message = f"The provider's stream failed before it finished: {reason}"
         yield _sse({"error": {"message": message, "type": "upstream_error"}})
 
 

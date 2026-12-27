@@ -213,7 +213,7 @@ async def test_provider_errors(client_scope_client, serve, upstream, status, kin
 
 @pytest.mark.asyncio
 async def test_rate_limit_keeps_retry_after(client_scope_client, serve, monkeypatch):  # noqa: F811
-    async def refuse(caller, request):
+    async def refuse(caller, request, route):
         raise GatewayError(429, "Slow down", "rate_limit_exceeded", {"Retry-After": "7"})
     monkeypatch.setattr(limits, "check", refuse)
     sent, response = await _exchange(client_scope_client, serve)

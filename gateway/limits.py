@@ -1,11 +1,12 @@
 """Per-caller limits, checked before any provider work can cost quota."""
 
+import json
 import math
 import time
 from collections import defaultdict, deque
 from fnmatch import fnmatchcase
 
-from core import client_keys
+from core import client_keys, pricing
 from core.schemas import ChatCompletionRequest
 from gateway.auth import Caller
 from gateway.errors import GatewayError
@@ -20,22 +21,22 @@ class _Window:
 
     def __init__(self):
         self._entries: deque[tuple[float, int]] = deque()  # (when, amount), oldest first
-        self._total = 0
+        self.total = 0
 
     def add(self, amount: int, now: float) -> None:
         self._entries.append((now, amount))
-        self._total += amount
+        self.total += amount
 
     def expire(self, now: float) -> bool:
         """Drop what is too old. True if nothing is left."""
         while self._entries and self._entries[0][0] + WINDOW_SECONDS <= now:
-            self._total -= self._entries.popleft()[1]
+            self.total -= self._entries.popleft()[1]
         return not self._entries
 
     def wait(self, limit: int, now: float) -> float:
         """Seconds until usage is below `limit`, or 0 if it is now."""
         self.expire(now)
-        total, seconds = self._total, 0.0
+        total, seconds = self.total, 0.0
         for when, amount in self._entries:
             if total < limit:
                 break
@@ -49,6 +50,15 @@ class _Window:
 _requests: dict[str, _Window] = defaultdict(_Window)
 _tokens: dict[str, _Window] = defaultdict(_Window)
 _last_sweep = 0.0
+# What requests still running are expected to use: (tokens, USD) each.
+_held: dict[str, list[tuple[int, float]]] = {}
+# ponytail: nobody knows a reply's length in advance, so a longer one can still overshoot a
+# limit. Reserve max_tokens instead if a limit must never be passed; callers that always send
+# a large max_tokens could then hardly run two requests at once.
+REPLY_ESTIMATE = 1000
+
+# Fields that make a provider use another model or a dearer tier than the one checked here.
+STEERING_FIELDS = ("models", "route", "service_tier")
 
 
 def _sweep(now: float) -> None:
@@ -74,22 +84,75 @@ def model_allowed(caller: Caller, provider: str | None, model: str) -> bool:
     )
 
 
-async def check(caller: Caller, request: ChatCompletionRequest) -> None:
-    """Raises GatewayError if the caller may not make this request now."""
+def estimate_tokens(text_bytes: int) -> int:
+    """About four bytes per token, rounded up."""
+    return -(-text_bytes // 4)
+
+
+def prompt_estimate(request: ChatCompletionRequest) -> int:
+    """Roughly the prompt's tokens. Images and files are left out: their size says nothing."""
+    size = len(json.dumps(request.tools)) if request.tools else 0
+    for message in request.messages:
+        content = message.content
+        parts = [content] if isinstance(content, str) else [p.get("text") for p in content or []]
+        size += sum(len(part.encode("utf-8", "replace")) for part in parts if isinstance(part, str))
+        size += len(json.dumps(message.tool_calls)) if message.tool_calls else 0
+    return estimate_tokens(size)
+
+
+async def check(
+    caller: Caller, request: ChatCompletionRequest, route: dict | None = None
+) -> tuple[int, float] | None:
+    """
+    Raises GatewayError if the caller may not make this request now. `route` is what
+    Router.prepare returned. The result must be given to release() when the request is over.
+    """
     if not model_allowed(caller, request.provider, request.model):
         raise GatewayError(
             403, f"This token may not use the model '{request.model}'.",
             "invalid_request_error", param="model", code="model_not_allowed",
         )
 
-    # ponytail: requests already running are not in the sum yet, so a burst can overshoot the
-    # budget by what it costs. Reserve an estimated cost here if that ever matters.
-    if caller.budget_usd is not None and caller.client_key_id is not None:
+    has_budget = caller.budget_usd is not None and caller.client_key_id is not None
+    if has_budget or caller.allowed_models:
+        for name in STEERING_FIELDS:
+            value = (request.model_extra or {}).get(name)
+            if value and not (name == "service_tier" and value in ("auto", "default", "flex")):
+                raise GatewayError(
+                    400, f"'{name}' cannot be used with a token that has a budget or a list of "
+                    "allowed models.", "invalid_request_error", param=name,
+                )
+
+    tokens = usd = 0
+    if has_budget or caller.tpm_limit is not None:
+        prompt = prompt_estimate(request)
+        limit = request.max_completion_tokens or request.max_tokens or REPLY_ESTIMATE
+        reply = max(0, min(limit, REPLY_ESTIMATE)) * (request.n or 1)
+        tokens = prompt + reply
+    if has_budget:
+        targets = route["targets"] if route else [request.model_dump(include={"provider", "model"})]
+        for target in targets:
+            price = await pricing.find(target["provider"], target["model"])
+            if not price:
+                # Or the budget could be dodged with any model, or spelling, that has no price.
+                raise GatewayError(
+                    403, f"This token has a budget, so it can only use models with a known price. "
+                    f"'{target['provider']}/{target['model'][:200]}' has none; an operator can "
+                    "add one under Prices.", "invalid_request_error", param="model",
+                    code="model_not_priced",
+                )
+            usd = max(usd, price.cost(prompt, reply))
         spent = await client_keys.period_spend(caller.client_key_id, caller.budget_period)
         if spent >= caller.budget_usd:
             raise GatewayError(
                 429, f"This token has used its budget of ${caller.budget_usd:g} for this "
                 f"{caller.budget_period} (UTC).", "insufficient_quota", code="insufficient_quota",
+            )
+        if spent + sum(held[1] for held in _held.get(caller.id, ())) >= caller.budget_usd:
+            raise GatewayError(
+                429, "This token's running requests may use up the rest of its budget. Try again "
+                "when they have finished.", "requests", headers={"Retry-After": "1"},
+                code="rate_limit_exceeded",
             )
 
     # No await from here on: checking and reserving must be one step, or concurrent requests
@@ -100,8 +163,13 @@ async def check(caller: Caller, request: ChatCompletionRequest) -> None:
     if caller.rpm_limit is not None:
         waits.append((_requests[caller.id].wait(caller.rpm_limit, now), "requests", caller.rpm_limit))
     if caller.tpm_limit is not None:
-        # Only finished requests are counted: nobody knows a reply's length in advance.
-        waits.append((_tokens[caller.id].wait(caller.tpm_limit, now), "tokens", caller.tpm_limit))
+        window = _tokens[caller.id]
+        seconds = window.wait(caller.tpm_limit, now)
+        if not seconds and window.total + sum(
+            held[0] for held in _held.get(caller.id, ())
+        ) >= caller.tpm_limit:
+            seconds = 1.0  # a guess: a request that is still running holds the rest
+        waits.append((seconds, "tokens", caller.tpm_limit))
     seconds, unit, limit = max(waits, default=(0.0, "", 0))
     if seconds > 0:
         retry_after = math.ceil(seconds)
@@ -111,6 +179,19 @@ async def check(caller: Caller, request: ChatCompletionRequest) -> None:
         )
     if caller.rpm_limit is not None:
         _requests[caller.id].add(1, now)
+    if not tokens:
+        return None
+    held = (tokens, usd)
+    _held.setdefault(caller.id, []).append(held)
+    return held
+
+
+def release(caller: Caller, held: tuple[int, float] | None) -> None:
+    """Forget what check() set aside, once the real usage has been counted."""
+    if held:
+        _held[caller.id].remove(held)
+        if not _held[caller.id]:
+            del _held[caller.id]
 
 
 def settle(caller: Caller, tokens: int) -> None:

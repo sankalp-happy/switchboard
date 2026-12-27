@@ -8,7 +8,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from core import client_keys
+from core import client_keys, pricing
 from core.database import get_db
 from gateway import limits
 from gateway.auth import Caller, require_client
@@ -27,6 +27,7 @@ def clock(monkeypatch):
     monkeypatch.setattr(limits, "_last_sweep", 0.0)
     limits._requests.clear()
     limits._tokens.clear()
+    limits._held.clear()
     return now
 
 
@@ -219,6 +220,7 @@ async def test_quiet_callers_are_forgotten(clock):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("period", ["day", "month"])
 async def test_budget_counts_only_priced_requests_of_this_period(admin, period):
+    await pricing.set_price("groq", "llama", 0, 0)
     client = await _create(admin, budget_usd=1.0, budget_period=period)
     other = await _create(admin)
     now = datetime.now(timezone.utc)

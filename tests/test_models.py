@@ -132,7 +132,7 @@ async def test_embeddings_fail_over_and_are_accounted_for(client_scope_client, m
     limited, invalid, used = (ids[r.headers["authorization"]] for r in seen)
     keys = {k["id"]: k for k in await key_manager.list_keys()}
     assert keys[limited]["rate_limit_remaining_tokens"] == 0
-    assert not keys[invalid]["is_enabled"]
+    assert keys[invalid]["is_enabled"]  # it may only lack permission for embeddings
     stats = {s["key_id"]: s for s in await get_usage_stats(5)}
     assert (stats[used]["request_count"], stats[used]["total_tokens"]) == (1, 9)
 

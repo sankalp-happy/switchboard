@@ -356,7 +356,9 @@ class Router:
         providers = ", ".join(dict.fromkeys(f"'{provider}'" for provider, _ in targets))
         return Exception(
             f"All API keys exhausted for provider {providers}. "
-            f"{len(errors)} attempt(s) failed. Last error: {last}"
+            f"{len(errors)} attempt(s) failed. Last error: "
+            # httpx's own text has the provider's URL in it, which is not the caller's business.
+            f"{f'the provider answered {_status(last)}' if _status(last) else last}"
         )
 
 

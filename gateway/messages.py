@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
+from core.request_log import redact
 from core.schemas import ChatCompletionRequest
 from gateway.auth import Caller, require_client
 from gateway.completions import ChunkStream, EventStreamResponse, complete
@@ -94,7 +95,7 @@ class CountTokensRequest(BaseModel):
     """
     model_config = ConfigDict(extra="allow")
 
-    model: str
+    model: str = Field(max_length=200)
     messages: List[Message] = Field(min_length=1)
     system: Union[str, List[Dict[str, Any]], None] = None
     tools: Optional[List[Dict[str, Any]]] = None
@@ -104,7 +105,7 @@ class CountTokensRequest(BaseModel):
     top_p: Optional[float] = None
     metadata: Optional[Dict[str, Any]] = None
     output_config: Optional[Dict[str, Any]] = None
-    provider: Optional[str] = None  # SwitchBoard's own, as on /v1/chat/completions
+    provider: Optional[str] = Field(default=None, max_length=200)  # SwitchBoard's own, as on /v1/chat/completions
 
 
 class MessagesRequest(CountTokensRequest):
@@ -489,7 +490,7 @@ async def _events(chunks: ChunkStream, model: str, request_id: str) -> AsyncIter
         yield _event("message_stop")
     except Exception as e:
         logger.error("Provider stream failed after it started: %r", e)
-        message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
+        message = f"The provider's stream failed before it finished: {redact(str(e) or repr(e))}"
         yield _event("error", error={"type": "api_error", "message": message},
                      request_id=request_id)
 

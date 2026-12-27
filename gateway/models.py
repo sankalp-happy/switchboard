@@ -3,10 +3,12 @@
 import asyncio
 import logging
 import time
+from functools import partial
 from typing import Any, AsyncIterator, List, Optional, Union
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import Field
 
 from core import http, routes
 from core.key_manager import key_manager
@@ -111,17 +113,24 @@ async def get_model(model_id: str, caller: Caller = Depends(require_client)) -> 
 # ---- Embeddings -----------------------------------------------------------
 
 class EmbeddingRequest(_OpenAIModel):
-    model: str
+    model: str = Field(max_length=200)
     input: Union[str, List[Any]]
-    provider: Optional[str] = None
+    provider: Optional[str] = Field(default=None, max_length=200)
 
 
-async def _embed(provider, provider_name, key_id, request, trace) -> AsyncIterator[dict]:
+async def _embed(
+    original: EmbeddingRequest, provider, provider_name, key_id, target, trace
+) -> AsyncIterator[dict]:
     """One upstream call, in the form the router's failover loop runs."""
     start = time.monotonic()
-    body = request.model_dump(exclude_unset=True, exclude={"provider", "messages"})
+    body = original.model_dump(exclude_unset=True, exclude={"provider"}) | {"model": target.model}
     response = await http.client().post(
         _url(provider, "embeddings"), headers=provider.headers, json=body)
+    if response.status_code == 401:
+        # Not raised as it is, because the router would disable the key. It may be fine for
+        # chat and only lack permission for this, and any caller can ask for embeddings.
+        raise GatewayError(
+            502, "The provider refused the key for embeddings.", "upstream_error")
     response.raise_for_status()
     data = response.json()
     trace.usage = {"prompt_tokens": (data.get("usage") or {}).get("prompt_tokens") or 0}
@@ -136,12 +145,16 @@ async def embeddings(
     request: EmbeddingRequest, http_request: Request, caller: Caller = Depends(require_client)
 ) -> Response:
     # What the router, the limits and the log know how to read.
-    target = ChatCompletionRequest(**request.model_dump(exclude_unset=True), messages=[])
+    extra = request.model_extra or {}
+    target = ChatCompletionRequest(
+        model=request.model, provider=request.provider, messages=[],
+        **{name: extra[name] for name in limits.STEERING_FIELDS if name in extra},
+    )
     log = RequestLog(target, caller, "/v1/embeddings", http_request.headers.get("x-request-id"))
     log.cache = "BYPASS"
     try:
-        await provider_router.prepare(target)
-        await limits.check(caller, target)
+        route = await provider_router.prepare(target)
+        log.held = await limits.check(caller, target, route)
         if target.provider is None:
             # Vectors of different models cannot be compared, so failing over between a
             # route's targets would quietly corrupt whatever index they go into.
@@ -150,7 +163,7 @@ async def embeddings(
         if target.provider == "anthropic":
             raise GatewayError(400, "Provider 'anthropic' has no embeddings API.",
                                "invalid_request_error", param="model")
-        data = await provider_router.route_request(target, log.trace, _embed)
+        data = await provider_router.route_request(target, log.trace, partial(_embed, request))
         log.status = "success"
         return JSONResponse(
             data, headers={"X-Provider": target.provider, "X-Request-ID": log.request_id})

@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.openapi.utils import get_openapi
 from contextlib import asynccontextmanager
@@ -245,6 +245,50 @@ Instrumentator().instrument(app).expose(
 )
 
 app.include_router(completions_router)
+
+
+# As much as nginx lets through (vis/default.conf.template) and as Anthropic accepts.
+MAX_BODY_BYTES = 32 * 1024 * 1024
+HTTP_METHODS = {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+
+
+class RequestGuard:
+    """
+    Turns away what would cost the gateway something before anyone has checked a token:
+    FastAPI reads and parses the whole body first, and Prometheus keeps a time series for
+    every method it has ever seen.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if scope["method"] not in HTTP_METHODS:
+            return await JSONResponse({"detail": "Method Not Allowed"}, 405)(scope, receive, send)
+        too_large = GatewayError(
+            413, f"The request body is larger than {MAX_BODY_BYTES // 1024**2} MB.",
+            "invalid_request_error")
+        length = dict(scope["headers"]).get(b"content-length", b"")
+        if length.isdigit() and int(length) > MAX_BODY_BYTES:
+            return await too_large.response()(scope, receive, send)
+        received = 0
+
+        async def limited():  # a chunked body does not say how long it is
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_BODY_BYTES:
+                # FastAPI passes on only this kind of exception while it reads a body.
+                raise HTTPException(413, too_large.error["message"])
+            return message
+
+        await self.app(scope, limited, send)
+
+
+# After the instrumentator, because the last one added runs first.
+app.add_middleware(RequestGuard)
 
 
 @app.get("/health")

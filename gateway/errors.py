@@ -1,6 +1,7 @@
 """One exception for every failure a /v1 caller sees, rendered in the OpenAI error shape."""
 
 import httpx
+from core.request_log import redact
 from fastapi.responses import JSONResponse
 
 
@@ -30,8 +31,9 @@ class GatewayError(Exception):
         error = body.get("error") if isinstance(body, dict) else None
         if not isinstance(error, dict):
             error = {"message": response.text[:500] or f"Provider returned {response.status_code}"}
-        result = cls(response.status_code, str(error.get("message") or ""), "upstream_error")
+        result = cls(response.status_code, "", "upstream_error")
         if retry_after := response.headers.get("retry-after"):
             result.headers["Retry-After"] = retry_after
-        result.error |= error
+        # It may quote the key that was refused.
+        result.error |= error | {"message": redact(str(error.get("message") or ""))}
         return result

@@ -20,7 +20,7 @@ class ChatMessage(_OpenAIModel):
 
 
 class ChatCompletionRequest(_OpenAIModel):
-    model: str
+    model: str = Field(max_length=200)  # it is stored with every request
     messages: List[ChatMessage]
     # No default: current Claude models reject any temperature below 1, so one the
     # caller did not ask for must not be invented here.
@@ -33,7 +33,7 @@ class ChatCompletionRequest(_OpenAIModel):
     parallel_tool_calls: Optional[bool] = None
     stream: Optional[bool] = False
     stream_options: Optional[Dict[str, Any]] = None
-    provider: Optional[str] = None
+    provider: Optional[str] = Field(default=None, max_length=200)
 
 
 class Usage(_OpenAIModel):
@@ -96,6 +96,7 @@ class RequestRecord(BaseModel):
     cache: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    usage_estimated: bool = False
     latency_ms: float
     ttft_ms: Optional[float] = None
     attempts: int = 0
