@@ -22,8 +22,17 @@ class OpenAICompatProvider(LLMProvider):
             "Content-Type": "application/json",
         }
 
-    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
+    def _payload(self, request: ChatCompletionRequest) -> dict:
         payload = request.model_dump(exclude_unset=True, exclude={"provider"})
+        # OpenAI's reasoning models refuse the old name, which many callers and both of the
+        # translated APIs use. Other vendors may know only that one, so it is not changed there.
+        if self.base_url.startswith("https://api.openai.com/") and "max_tokens" in payload:
+            limit = payload.pop("max_tokens")
+            payload.setdefault("max_completion_tokens", limit)
+        return payload
+
+    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
+        payload = self._payload(request)
         start = time.time()
         response = await http.client().post(self.base_url, headers=self.headers, json=payload)
         response.raise_for_status()
@@ -58,7 +67,7 @@ class OpenAICompatProvider(LLMProvider):
         )
 
     async def stream(self, request: ChatCompletionRequest) -> AsyncIterator[dict]:
-        payload = request.model_dump(exclude_unset=True, exclude={"provider"})
+        payload = self._payload(request)
         # Always ask for usage: per-key accounting needs it even if the caller does not.
         payload["stream_options"] = {**(request.stream_options or {}), "include_usage": True}
         async with aclosing(self._events(payload)) as events:

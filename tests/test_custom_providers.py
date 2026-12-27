@@ -1,5 +1,7 @@
 """Providers added at runtime, through the real admin API, router and adapter."""
 
+import json
+
 import httpx
 import pytest
 
@@ -113,3 +115,32 @@ async def test_base_url_is_normalised(admin_client, given, stored):
 async def test_bad_provider_is_rejected(admin_client, name, base_url):
     resp = await admin_client.post("/admin/providers", json={"name": name, "base_url": base_url})
     assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url, field", [
+    ("https://api.openai.com/v1", "max_completion_tokens"), ("https://api.mistral.test/v1", "max_tokens"),
+])
+async def test_openai_gets_the_only_token_limit_its_reasoning_models_accept(
+    admin_client, mock_upstream, url, field
+):
+    bodies = []
+
+    def upstream(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+
+    mock_upstream(upstream)
+    await admin_client.post("/admin/providers", json={"name": "acme", "base_url": url})
+    await admin_client.post("/admin/keys", json={"provider": "acme", "api_key": "k"})
+    messages = [{"role": "user", "content": "hi"}]
+    for path, body in (
+        ("chat/completions", {"messages": messages, "max_tokens": 50}),
+        ("messages", {"messages": messages, "max_tokens": 50}),
+        ("responses", {"input": "hi", "max_output_tokens": 50}),
+    ):
+        response = await admin_client.post(f"/v1/{path}", json={"model": "acme/m", **body})
+        assert response.status_code == 200, response.text
+    limits = [{k: v for k, v in body.items() if k.startswith("max")} for body in bodies]
+    assert limits == [{field: 50}] * 3
