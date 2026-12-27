@@ -1,10 +1,11 @@
 # Providers
 
-Three adapters ship today: Groq, Google, and Anthropic. Each translates between
-SwitchBoard's unified schema and one vendor's HTTP API.
+Three providers are built in: Groq, Google, and Anthropic. Any other OpenAI-compatible service can
+be added at runtime and is served by `CustomProvider`. Each adapter connects SwitchBoard's unified
+schema to one HTTP API.
 
 There are **no vendor SDKs** in the dependency list. Every adapter talks to its upstream
-over raw `httpx`, because Groq and Google both expose OpenAI-compatible REST endpoints and
+over raw `httpx`, because everything but Anthropic exposes an OpenAI-compatible REST endpoint and
 Anthropic's differences are small enough to handle by hand. (`google-genai` is a dependency,
 but it is used only by the semantic cache for embeddings, not by any completion adapter.)
 
@@ -21,17 +22,17 @@ class LLMProvider(ABC):
 ```
 
 Only `generate` and `stream` are actually called. `health_check` and `get_cost_per_token` are implemented
-by all three adapters but invoked by nothing — no route, no router path, no metric. Treat
+by every adapter but invoked by nothing — no route, no router path, no metric. Treat
 them as reserved surface: `get_cost_per_token` in particular returns rough hardcoded
-estimates (and zeros for Anthropic) that no code depends on and nobody has verified.
+estimates for Groq (and zeros for the rest) that no code depends on and nobody has verified.
 
 Every adapter takes `api_key` as a constructor argument, falling back to the matching
-setting when it is `None`. The router always passes an explicit key from the database; the
+setting when it is `None`, except `CustomProvider`, which has no setting. The router always passes an explicit key from the database; the
 settings fallback exists for direct instantiation.
 
 ## `ProviderResult`
 
-`core/schemas.py:60`. What `generate` returns.
+`core/schemas.py`. What `generate` returns.
 
 | Field | Type | Set by |
 |---|---|---|
@@ -43,7 +44,8 @@ settings fallback exists for direct instantiation.
 
 `rate_limit_headers` is built by one helper in `providers/base.py`: every response header whose
 lowercased name starts with `x-ratelimit`, passed through verbatim for
-`core/key_manager.py` to parse.
+`core/key_manager.py` to parse. Anthropic's start with `anthropic-ratelimit-`, so they are not
+collected and its keys' quota is never tracked. Failover on errors still works.
 
 ## Streaming
 
@@ -62,7 +64,7 @@ wins, so a stream that breaks is still counted for what was reported by then.
 
 ## The registry
 
-`routing/router.py:38`:
+`routing/router.py`:
 
 ```python
 BUILT_IN_PROVIDERS = {
@@ -86,12 +88,12 @@ Names are matched exactly and case-sensitively against `request.provider` or
 | Auth header | `Authorization: Bearer <key>` | `Authorization: Bearer <key>` | `x-api-key: <key>` |
 | Extra headers | — | — | `anthropic-version: 2023-06-01` |
 | Payload | request passed through | request passed through | rebuilt, see below |
-| Timeout | `TIMEOUT` in `providers/base.py`, shared by all three | | |
+| Timeout | `TIMEOUT` in `providers/base.py`, shared by every adapter | | |
 | Settings fallback | `GROQ_API_KEY` | `GOOGLE_API_KEY` | `ANTHROPIC_API_KEY` |
 
-### Groq and Google
+### Groq, Google and custom providers
 
-Both are subclasses of `OpenAICompatProvider` (`providers/openai_compat.py`) and only supply
+All are subclasses of `OpenAICompatProvider` (`providers/openai_compat.py`) and only supply
 a name, a URL and a key. The payload is
 `request.model_dump(exclude_unset=True, exclude={"provider"})`, so the vendor receives
 exactly the fields the caller sent and never sees SwitchBoard's routing field. Unsupported
@@ -166,7 +168,7 @@ vendor with its own API format, or one worth building in.
    abstract methods. In `generate`: time the call, `raise_for_status()`, map the
    response into `ChatCompletionResponse`, collect `x-ratelimit*` headers, and return a
    `ProviderResult` with `provider` set to your registry name and `latency_ms` filled in.
-2. **Register it.** Add it to the dict at `routing/router.py:38`. The name you use there is
+2. **Register it.** Add it to `BUILT_IN_PROVIDERS` in `routing/router.py`. The name you use there is
    what callers pass as `provider` in the request body.
 3. **Add the setting.** A new `<VENDOR>_API_KEY` field on `Settings` in `core/config.py` if
    you want an environment fallback, plus a line in `.env.example` and the compose

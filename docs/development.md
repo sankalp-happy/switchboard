@@ -72,6 +72,7 @@ broken test setup.
 |---|---|---|
 | `_close_db_at_session_end` | session, autouse | Closes the shared aiosqlite connection once at the end, reaping its worker thread so pytest does not hang at exit |
 | `clean_db` | function | Truncates the tables between tests. Deliberately does **not** close the singleton connection |
+| `mock_upstream` | function | Replaces only the network under every provider adapter; adapter, router and gateway run for real |
 | `stub_router` | function | Monkeypatches the router so tests never make real HTTP calls |
 | `admin_client` | function | `AsyncClient` over `ASGITransport` with the admin token attached |
 | `client_scope_client` | function | Same with a client-scope token |
@@ -83,21 +84,21 @@ be untestable by this suite.
 
 ## Test suite map
 
-Eleven files, roughly 2600 lines.
-
-| File | Lines | Covers |
-|---|---|---|
-| `conftest.py` | 169 | Bootstrap and fixtures (above) |
-| `test_auth.py` | 316 | Token parsing, fail-closed validation, bearer extraction, the full scope matrix, `WWW-Authenticate` |
-| `test_semantic_cache.py` | 333 | The 0.9 threshold admit/reject boundary, disabled-embeddings bypass, similarity header semantics, plus one live `integration` test |
-| `test_token_exhaustion.py` | 248 | The `scripts/token_exhaustion.py` load generator itself |
-| `test_usage_tracking.py` | 246 | Minute buckets, aggregation windows, cleanup |
-| `test_key_manager.py` | 202 | Encryption round-trip, masking, header and duration parsing, selection order, exhaustion, sweeper |
-| `test_chat_parameters.py` | 273 | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
-| `test_routing.py` | 210 | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
-| `test_admin_api.py` | 133 | Admin CRUD, `/health`, and that `app.version` tracks the `VERSION` file |
-| `test_provider_routing.py` | 102 | Per-request provider selection |
-| `test_streaming.py` | 323 | Chunk relay and translation, usage, failover before the first chunk, errors after it, client disconnects |
+| File | Covers |
+|---|---|
+| `conftest.py` | Bootstrap and fixtures (above) |
+| `test_auth.py` | Token parsing, fail-closed validation, bearer extraction, the full scope matrix, `WWW-Authenticate` |
+| `test_semantic_cache.py` | The 0.9 threshold admit/reject boundary, disabled-embeddings bypass, similarity header semantics, plus one live `integration` test |
+| `test_token_exhaustion.py` | The `scripts/token_exhaustion.py` load generator itself |
+| `test_usage_tracking.py` | Minute buckets, aggregation windows, cleanup |
+| `test_key_manager.py` | Encryption round-trip, masking, header and duration parsing, selection order, exhaustion, sweeper |
+| `test_chat_parameters.py` | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
+| `test_routing.py` | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
+| `test_admin_api.py` | Admin CRUD, `/health`, and that `app.version` tracks the `VERSION` file |
+| `test_provider_routing.py` | Per-request provider selection |
+| `test_custom_providers.py` | Adding, using and deleting custom providers, name and URL validation |
+| `test_docs.py` | That the docs name every route, setting, metric and test file, and that relative links resolve |
+| `test_streaming.py` | Chunk relay and translation, usage, failover before the first chunk, errors after it, client disconnects |
 
 `test_semantic_cache.py` is the worked example of the two-tier pattern: unit tests patch
 `RedisCache._get_embedding` with fixed vectors to exercise the cosine gate deterministically,
@@ -114,7 +115,7 @@ async def test_something_real():
 
 ### Coverage
 
-Measured at 88% overall. Every provider adapter and the router are at 90% or more. The thinnest
+Measured at 88% overall on 2026-12-27. Every provider adapter and the router are at 90% or more. The thinnest
 file is `gateway/main.py` at 70%, mostly the startup flow and background tasks. For anything
 that calls a provider, use the `mock_upstream` fixture: it replaces only the network, so the
 adapter, router and gateway all run for real.
@@ -144,9 +145,9 @@ and the two have drifted before, so this is enforcement rather than an HTML comm
 3. The `VERSION` string appears in `README.md`, `site/docs.html`, and `CHANGELOG.md`.
 4. Every path named in the README's "Project Structure" fenced block actually exists.
 
-**These checks do not scan `docs/`.** The pages in this directory therefore avoid version
-strings and clone URLs deliberately — adding one would create a drift source that nothing
-polices. Note also that check 4 is one-directional: it verifies claimed paths exist, not
+**These checks do not scan `docs/`.** `tests/test_docs.py`, in the `test` job, does: it compares
+routes, settings, metrics and test files with the code. Neither looks at version strings or clone
+URLs in this directory, so the pages here avoid them deliberately. Note also that check 4 is one-directional: it verifies claimed paths exist, not
 that existing paths are claimed, so adding a directory without mentioning it in the README
 is safe.
 

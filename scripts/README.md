@@ -8,17 +8,19 @@ against a gateway you control.
 
 ## `verify-hardening.sh`
 
-Asserts the deployment hardening is still in place on a running stack: that the
-repo is not bind-mounted into the gateway container, that `/metrics` refuses a
-client token, that Grafana requires a login, and that CORS does not send
-credentials cross-origin.
+Asserts the deployment hardening is still in place on a running stack: that Redis
+is not reachable from the host, that the admin API, completions, `/openapi.json`
+and `/metrics` refuse anonymous callers, that a client token cannot reach
+`/admin`, that no CORS headers are sent, that the repo is not bind-mounted into
+the gateway container, and that Grafana requires a login.
 
 ```bash
 ./scripts/verify-hardening.sh
 ```
 
-Reads `ADMIN_TOKENS` and `CLIENT_TOKENS` from the environment. Run it after any
-change to `docker-compose.yml`, `vis/default.conf.template`, or the auth layer.
+Reads the tokens and ports from the environment, or from `.env`. Run it from the
+repo root, after any change to `docker-compose.yml`, `vis/default.conf.template`,
+or the auth layer.
 
 ---
 

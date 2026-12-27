@@ -5,22 +5,22 @@ Base URL is the gateway itself (`http://localhost:8000` by default). Every route
 
 ## Route table
 
-| Method | Path | Guard | Defined at |
+| Method | Path | Guard | Handler |
 |---|---|---|---|
-| POST | `/v1/chat/completions` | `require_client` | `gateway/main.py:347` |
-| GET | `/health` | none | `gateway/main.py:416` |
-| GET | `/metrics` | `require_admin` | `gateway/main.py:247` |
-| GET | `/openapi.json` | `require_admin` | `gateway/main.py:212` |
-| GET | `/docs` | none (empty shell) | `gateway/main.py:224` |
-| POST | `/admin/keys` | `require_admin` | `gateway/admin.py:65` |
-| GET | `/admin/keys` | `require_admin` | `gateway/admin.py:83` |
-| DELETE | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:90` |
-| PATCH | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:99` |
-| GET | `/admin/keys/usage` | `require_admin` | `gateway/admin.py:158` |
-| GET | `/admin/providers` | `require_admin` | `gateway/admin.py:108` |
-| POST | `/admin/providers` | `require_admin` | `gateway/admin.py:136` |
-| DELETE | `/admin/providers/{name}` | `require_admin` | `gateway/admin.py:149` |
-| GET | `/admin/stats` | `require_admin` | `gateway/admin.py:187` |
+| POST | `/v1/chat/completions` | `require_client` | `chat_completions` in `gateway/main.py` |
+| GET | `/health` | none | `health_check` in `gateway/main.py` |
+| GET | `/metrics` | `require_admin` | `Instrumentator` in `gateway/main.py` |
+| GET | `/openapi.json` | `require_admin` | `openapi_schema` in `gateway/main.py` |
+| GET | `/docs` | none (empty shell) | `swagger_ui` in `gateway/main.py` |
+| POST | `/admin/keys` | `require_admin` | `add_key` in `gateway/admin.py` |
+| GET | `/admin/keys` | `require_admin` | `list_keys` in `gateway/admin.py` |
+| DELETE | `/admin/keys/{key_id}` | `require_admin` | `delete_key` in `gateway/admin.py` |
+| PATCH | `/admin/keys/{key_id}` | `require_admin` | `toggle_key` in `gateway/admin.py` |
+| GET | `/admin/keys/usage` | `require_admin` | `keys_usage` in `gateway/admin.py` |
+| GET | `/admin/providers` | `require_admin` | `list_providers` in `gateway/admin.py` |
+| POST | `/admin/providers` | `require_admin` | `create_provider` in `gateway/admin.py` |
+| DELETE | `/admin/providers/{name}` | `require_admin` | `remove_provider` in `gateway/admin.py` |
+| GET | `/admin/stats` | `require_admin` | `get_stats` in `gateway/admin.py` |
 
 `/redoc` is deliberately absent: ReDoc has no clean way to attach an auth header to its
 schema fetch, and the schema is admin-guarded.
@@ -31,7 +31,7 @@ schema fetch, and the schema is admin-guarded.
 
 OpenAI-compatible chat completion. Accepts either a client or an admin token.
 
-### Request body — `ChatCompletionRequest` (`core/schemas.py:22`)
+### Request body — `ChatCompletionRequest` (`core/schemas.py`)
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
@@ -45,14 +45,14 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 | `provider` | `str?` | `null` | `groq`, `google`, `anthropic`, or a custom provider. Falls back to `SWITCHBOARD_PROVIDER` |
 | anything else | | | Kept and passed to the adapter. Never silently dropped |
 
-Groq and Google receive every field as sent and reject what they do not support. Anthropic
+Groq, Google and custom providers receive every field as sent and reject what they do not support. Anthropic
 requests are translated, and a field without an equivalent is rejected with 400. See
 [providers.md](providers.md#anthropic).
 
 `provider` is stripped from the payload before it is forwarded upstream
 (`model_dump(exclude={"provider"})`), so it never leaks to the vendor.
 
-### Response body — `ChatCompletionResponse` (`core/schemas.py:51`)
+### Response body — `ChatCompletionResponse` (`core/schemas.py`)
 
 ```json
 {
@@ -94,7 +94,7 @@ prompt, a request that uses tools or content parts, or the cache disabled becaus
 | 401 | Missing or malformed `Authorization` header |
 | 403 | Well-formed token that is not in `CLIENT_TOKENS` union `ADMIN_TOKENS` |
 | 422 | Body fails Pydantic validation |
-| 502 | Provider call failed, or every key for the provider is exhausted |
+| 502 | Provider call failed, every key for the provider is exhausted, it has no enabled key, or its name is unknown |
 
 ### Error shape
 
@@ -140,7 +140,8 @@ client disconnects, the request to the provider is closed.
 
 ## GET /health
 
-The only unauthenticated route. Docker healthchecks and orchestration depend on it.
+Needs no token, because healthchecks and orchestration depend on it. The only other open route is
+the empty `/docs` shell.
 
 ```json
 {"status": "ok", "version": "...", "cache": "ok"}
@@ -177,7 +178,7 @@ page itself would make it unloadable. Its inline JS prompts for the token, store
 ## Admin API
 
 All routes are mounted under `/admin` with `Depends(require_admin)` declared **on the
-router** (`gateway/admin.py:29`), not on the `include_router()` call — so the guard travels
+router** (`gateway/admin.py`), not on the `include_router()` call — so the guard travels
 with the routes through any remount or refactor.
 
 ### POST /admin/keys
@@ -194,7 +195,8 @@ Request `AddKeyRequest`:
 {"id": 3, "message": "Key added successfully"}
 ```
 
-Raises `RuntimeError` (rendered as 500) if `ENCRYPTION_KEY` is unset.
+Returns 400 if `provider` is neither built in nor added through `POST /admin/providers`. Raises
+`RuntimeError` (rendered as 500) if `ENCRYPTION_KEY` is unset.
 
 ### GET /admin/keys
 
@@ -234,8 +236,8 @@ and `get_usage_stats(1)` and merging them by key id. Keys with no traffic appear
            "last_1m":  {"request_count": 2,  "total_tokens": 3120}}]}
 ```
 
-Bucket resolution is one minute, so `last_1m` is the current minute bucket and can read as
-0 immediately after a request in the previous minute. Retention is 25 hours, so `last_24h`
+Bucket resolution is one minute, so `last_1m` is the current minute plus the whole previous
+one: between one and two minutes of traffic. Retention is 25 hours, so `last_24h`
 is always fully covered.
 
 ### GET /admin/providers
@@ -247,7 +249,7 @@ Every provider, built-in and custom, with its key counts. `base_url` is `null` f
                 "total_keys": 3, "enabled_keys": 2, "keys_with_quota": 1}]}
 ```
 
-`keys_with_quota` counts keys whose `rate_limit_remaining_tokens` is `NULL` (never used,
+`keys_with_quota` counts keys whose `rate_limit_remaining_tokens` is `NULL` (not known,
 treated as unlimited) or greater than 100 — the same threshold the router uses. Note it
 counts *all* keys matching that quota condition, including disabled ones.
 

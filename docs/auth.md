@@ -17,7 +17,7 @@ third module that both can depend on.
 | `CLIENT_TOKENS` | `/v1/*` | `require_client` |
 
 **Admin is a superset of client.** `require_client` accepts `CLIENT_TOKENS | ADMIN_TOKENS`
-(`gateway/auth.py:146`). The reverse is not true: a client token is rejected by
+(`gateway/auth.py`). The reverse is not true: a client token is rejected by
 `require_admin`, so a client can never read or modify your provider keys.
 
 The superset rule exists so the admin dashboard can hold a single credential and still use
@@ -40,12 +40,12 @@ Authorization: Bearer <token>
 and collapses duplicates into a `frozenset`. `""` becomes `frozenset()`, which is what makes
 the startup validation below able to detect an unset variable.
 
-Both sets are parsed **once at import** (`gateway/auth.py:61-62`), never per request. The
+Both sets are parsed **once at import** (`gateway/auth.py`), never per request. The
 consequence is that changing `ADMIN_TOKENS` or `CLIENT_TOKENS` requires a restart.
 
 ## Fail-closed startup
 
-`validate_auth_config()` runs at import (`gateway/auth.py:96`) and raises `RuntimeError` if
+`validate_auth_config()` runs at import (`gateway/auth.py`) and raises `RuntimeError` if
 either token set is empty:
 
 ```
@@ -106,7 +106,8 @@ Exactly two routes:
 Both settings are comma-separated lists specifically to make this a no-downtime operation:
 
 1. Append a newly generated token: `ADMIN_TOKENS=old_token,new_token`.
-2. Restart the gateway. Both are now accepted.
+2. Restart the gateway. Both are now accepted. With Compose use `docker compose up -d`, because
+   `docker compose restart` keeps the old environment.
 3. Migrate callers to the new token.
 4. Remove the old one and restart again.
 
@@ -117,7 +118,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 If you rotate `ADMIN_TOKENS`, also update `prometheus/scrape_token`, which holds the first
-entry — otherwise Prometheus scrapes will start returning 403.
+entry — otherwise Prometheus scrapes start returning 403 once the old token is removed.
+Re-running `./setup.sh` rewrites it.
 
 ## Known gaps
 
@@ -129,4 +131,4 @@ entry — otherwise Prometheus scrapes will start returning 403.
   at P1; see [caching.md](caching.md).
 - **Prometheus holds a full admin credential.** `/metrics` reuses the admin scope rather
   than having a metrics-only one, so the Prometheus container can also call `/admin/*`. The
-  suggested fix, noted inline at `gateway/main.py:243-246`, is a `METRICS_TOKENS` scope.
+  suggested fix, noted in a comment beside the route in `gateway/main.py`, is a `METRICS_TOKENS` scope.

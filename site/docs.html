@@ -71,8 +71,8 @@
     </div>
     <h1>Documentation</h1>
     <p class="lede">
-      Everything below is taken from the repository as it stands at
-      <span class="inline">v0.2.0</span>: commands from <span class="inline">setup.sh</span>,
+      Everything below is taken from the repository's <span class="inline">main</span> branch:
+      commands from <span class="inline">setup.sh</span>,
       variables from <span class="inline">.env.example</span>, metrics from
       <span class="inline">core/metrics.py</span>. Where a value is hardcoded rather than
       configurable, the file to edit is named.
@@ -120,12 +120,15 @@
       </ul>
       <p>
         Supported providers are <span class="inline">groq</span>,
-        <span class="inline">google</span> and <span class="inline">anthropic</span>. There is no
-        hosted version. You run the whole stack yourself from one Compose file.
+        <span class="inline">google</span> and <span class="inline">anthropic</span>, plus any
+        OpenAI-compatible service you <a href="#admin">add yourself</a>. There is no hosted version. You run the whole stack yourself from one Compose file.
       </p>
       <div class="note">
         <b>Version note:</b> the gateway reports <span class="inline">0.2.0</span> from
-        <span class="inline">/health</span>. This documentation describes that build.
+        <span class="inline">/health</span>. This page follows the <span class="inline">main</span>
+        branch, which is ahead of that release; the
+        <a href="https://github.com/sankalp-happy/switchboard/blob/main/CHANGELOG.md">changelog</a>
+        lists what is new under Unreleased.
       </div>
     </section>
 
@@ -142,7 +145,10 @@
       <h3>Provider keys</h3>
       <p>
         All provider keys are optional at install time; you can add them later from the control
-        panel or the admin API without restarting anything.
+        panel or the admin API without restarting anything. Only
+        <span class="inline">GROQ_API_KEY</span> is copied from <span class="inline">.env</span> into
+        the gateway's key store. To send completions to Google or Anthropic, add their keys in the
+        control panel, even if you gave them to <span class="inline">setup.sh</span>.
       </p>
       <div class="tablewrap">
         <table>
@@ -157,7 +163,7 @@
       <div class="note">
         <b>Without <code>GOOGLE_API_KEY</code></b> the gateway still starts and serves requests. It
         simply runs with the semantic cache disabled and every response reports
-        <span class="inline">X-Cache: MISS</span>. The embedding client is the only thing that needs it.
+        <span class="inline">X-Cache: MISS</span>. The embedding client is the only thing that uses it.
       </div>
     </section>
 
@@ -178,10 +184,10 @@
       <p><span class="inline">setup.sh</span> will:</p>
       <ol class="plain">
         <li>Verify your Docker and Compose v2 installation.</li>
-        <li>Generate the Fernet <span class="inline">ENCRYPTION_KEY</span> for you.</li>
-        <li>Prompt for any provider keys you want to seed.</li>
+        <li>Generate the <span class="inline">ENCRYPTION_KEY</span>, the admin and client tokens, and the Redis and Grafana passwords.</li>
+        <li>Prompt for provider keys, all optional.</li>
         <li>Write <span class="inline">.env</span>, remapping any host port that is already occupied.</li>
-        <li>Bring the stack up and wait until every service reports healthy.</li>
+        <li>Bring the stack up, wait until the gateway reports healthy, and print your URLs and tokens.</li>
       </ol>
       <p>
         It is safe to re-run. Existing <span class="inline">.env</span> values are reused and never
@@ -227,7 +233,7 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
       <p>
         The chosen ports are written to <span class="inline">.env</span> as
         <span class="inline">GATEWAY_PORT</span>, <span class="inline">ADMIN_UI_PORT</span>,
-        <span class="inline">REDIS_PORT</span>, <span class="inline">PROMETHEUS_PORT</span> and
+        <span class="inline">PROMETHEUS_PORT</span> and
         <span class="inline">GRAFANA_PORT</span>, and the summary prints the real URLs. They persist
         across runs, so your URLs stay stable. Edit <span class="inline">.env</span> to move a
         service back.
@@ -280,20 +286,28 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
     <!-- MANUAL -->
     <section id="manual">
       <h2>Manual setup</h2>
-      <p>If you'd rather not run the script, the same result takes three steps.</p>
+      <p>
+        If you'd rather not run the script, create <span class="inline">.env</span>, generate the five
+        required secrets into it, and write the token file Prometheus reads. That file must exist
+        before the first start.
+      </p>
       <div class="code">
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
 <pre><code><span class="t-cmd">cp</span> .env.example .env
 
-<span class="t-com"># generate a Fernet key and paste it as ENCRYPTION_KEY in .env</span>
-<span class="t-cmd">python</span> -c <span class="t-str">"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"</span>
+<span class="t-kw">for</span> name <span class="t-kw">in</span> ENCRYPTION_KEY ADMIN_TOKENS CLIENT_TOKENS REDIS_PASSWORD GRAFANA_ADMIN_PASSWORD; <span class="t-kw">do</span>
+  <span class="t-cmd">sed</span> -i.bak <span class="t-str">"s|^$name=\$|$name=$(openssl rand -base64 32 | tr '+/' '-_')|"</span> .env &amp;&amp; rm .env.bak
+<span class="t-kw">done</span>
+
+<span class="t-cmd">sed</span> -n <span class="t-str">'s/^ADMIN_TOKENS=//p'</span> .env | tr -d <span class="t-str">'\n'</span> &gt; prometheus/scrape_token
 
 <span class="t-cmd">docker</span> compose up --build</code></pre>
       </div>
       <div class="note note--warn">
         <b><code>ENCRYPTION_KEY</code> is mandatory.</b> It has no default, and
         <span class="inline">core/key_manager.py</span> raises at first use without it. Losing it
-        makes every stored key undecryptable. Back it up alongside the database volume.
+        makes every stored key undecryptable, so back it up. The gateway also refuses to start without
+        <code>ADMIN_TOKENS</code> and <code>CLIENT_TOKENS</code>, and Compose without the two passwords.
       </div>
     </section>
 
@@ -332,9 +346,13 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
 <pre><code><span class="t-cmd">export</span> GROQ_API_KEY=<span class="t-str">"gsk_..."</span>
 <span class="t-cmd">export</span> GOOGLE_API_KEY=<span class="t-str">"AIza..."</span>
-<span class="t-cmd">export</span> ANTHROPIC_API_KEY=<span class="t-str">"sk-ant-..."</span>
 <span class="t-cmd">export</span> ENCRYPTION_KEY=<span class="t-str">"$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"</span>
-<span class="t-cmd">export</span> REDIS_URL=<span class="t-str">"redis://localhost:6379/0"</span></code></pre>
+<span class="t-cmd">export</span> REDIS_URL=<span class="t-str">"redis://localhost:6379/0"</span>
+
+<span class="t-com"># required: the gateway refuses to start without them</span>
+<span class="t-cmd">export</span> ADMIN_TOKENS=<span class="t-str">"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"</span>
+<span class="t-cmd">export</span> CLIENT_TOKENS=<span class="t-str">"$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"</span>
+<span class="t-cmd">echo</span> <span class="t-str">"admin: $ADMIN_TOKENS  client: $CLIENT_TOKENS"</span></code></pre>
       </div>
 
       <h4>5 · Run</h4>
@@ -358,11 +376,13 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
       <h3 id="usage-curl">Chat completions</h3>
       <p>
         The endpoint mirrors the OpenAI request shape. <span class="inline">provider</span> is the
-        one addition, a SwitchBoard extension that pins this single call to a vendor.
+        one addition, a SwitchBoard extension that pins this single call to a vendor. Authenticate with
+        one of your <span class="inline">CLIENT_TOKENS</span>; <span class="inline">setup.sh</span> prints it.
       </p>
       <div class="code">
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
 <pre><code><span class="t-cmd">curl</span> -X POST http://localhost:8000/v1/chat/completions \
+  -H <span class="t-str">"Authorization: Bearer $CLIENT_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{
     "model": "llama-3.1-8b-instant",
@@ -399,7 +419,7 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
 
 client = <span class="t-fn">OpenAI</span>(
     base_url=<span class="t-str">"http://localhost:8000/v1"</span>,
-    api_key=<span class="t-str">"not-needed"</span>,  <span class="t-com"># SwitchBoard holds the provider keys</span>
+    api_key=<span class="t-str">"your-client-token"</span>,  <span class="t-com"># an entry of CLIENT_TOKENS, not a provider key</span>
 )
 
 response = client.chat.completions.<span class="t-fn">create</span>(
@@ -409,8 +429,9 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 <span class="t-fn">print</span>(response.choices[<span class="t-num">0</span>].message.content)</code></pre>
       </div>
       <p>
-        The <span class="inline">api_key</span> value is ignored. The gateway does not authenticate
-        callers. See <a href="#security">Auth &amp; exposure</a>.
+        The client sends <span class="inline">api_key</span> as the bearer token, so it must be one of
+        your client tokens. Anything else gets a <span class="inline">403</span>. See
+        <a href="#security">Auth &amp; exposure</a>.
       </p>
 
       <h3 id="usage-headers">Response headers</h3>
@@ -420,19 +441,16 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <thead><tr><th scope="col">Header</th><th scope="col">Description</th></tr></thead>
           <tbody>
             <tr><td><code>X-Cache</code></td><td><code>HIT</code> if served from the semantic cache, <code>MISS</code> otherwise.</td></tr>
-            <tr><td><code>X-Semantic-Similarity</code></td><td>Cosine similarity of the closest cached prompt, to four decimals.</td></tr>
+            <tr><td><code>X-Semantic-Similarity</code></td><td>Cosine similarity of the closest cached prompt for the same model, provider and parameters. Absent if nothing was compared.</td></tr>
             <tr><td><code>X-Provider</code></td><td>The provider that served the request. Present on misses.</td></tr>
             <tr><td><code>X-Latency-Ms</code></td><td>Provider response time in milliseconds. Present on misses, except streams.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>CORS note:</b> only <span class="inline">X-Cache</span> and
-        <span class="inline">X-Semantic-Similarity</span> are listed in
-        <span class="inline">expose_headers</span> on the CORS middleware. Browser JavaScript on a
-        cross-origin page can read those two; <span class="inline">X-Provider</span> and
-        <span class="inline">X-Latency-Ms</span> are visible to server-side clients and to the
-        bundled control panel, which nginx proxies same-origin.
+        <b>CORS note:</b> the gateway sends no CORS headers, so browser JavaScript on another origin
+        cannot read its responses. The bundled control panel is not affected, because nginx serves it
+        and the API from the same origin.
       </div>
 
       <h3 id="usage-cache">Cache behaviour in practice</h3>
@@ -469,14 +487,18 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <thead><tr><th scope="col">Variable</th><th scope="col">Required</th><th scope="col">Default</th><th scope="col">Description</th></tr></thead>
           <tbody>
             <tr><td><code>ENCRYPTION_KEY</code></td><td>Yes</td><td>none</td><td>Fernet key used to encrypt provider keys at rest.</td></tr>
+            <tr><td><code>ADMIN_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Guards <code>/admin/*</code>, <code>/metrics</code> and <code>/openapi.json</code>; also valid on <code>/v1/*</code>.</td></tr>
+            <tr><td><code>CLIENT_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Guards <code>/v1/*</code> only.</td></tr>
+            <tr><td><code>REDIS_PASSWORD</code></td><td>Compose only</td><td>none</td><td>Password of the bundled Redis.</td></tr>
+            <tr><td><code>GRAFANA_ADMIN_PASSWORD</code></td><td>Compose only</td><td>none</td><td>Password of the Grafana <code>admin</code> user.</td></tr>
             <tr><td><code>GROQ_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Seeded into the database on first start if no Groq key exists yet.</td></tr>
-            <tr><td><code>GOOGLE_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Powers the semantic cache's embeddings. Absent ⇒ cache disabled.</td></tr>
-            <tr><td><code>ANTHROPIC_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Enables the <code>anthropic</code> provider.</td></tr>
+            <tr><td><code>GOOGLE_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Used for the semantic cache's embeddings only. Absent ⇒ cache disabled.</td></tr>
+            <tr><td><code>ANTHROPIC_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Has no effect on requests. Add the key through the admin API.</td></tr>
             <tr><td><code>SWITCHBOARD_PROVIDER</code></td><td>No</td><td><code>groq</code></td><td>Provider used when a request omits <code>provider</code>.</td></tr>
-            <tr><td><code>REDIS_URL</code></td><td>No</td><td><code>redis://localhost:6379/0</code></td><td>Compose overrides this to <code>redis://redis:6379/0</code>.</td></tr>
+            <tr><td><code>REDIS_URL</code></td><td>No</td><td><code>redis://localhost:6379/0</code></td><td>Compose overrides this to <code>redis://:$REDIS_PASSWORD@redis:6379/0</code>.</td></tr>
             <tr><td><code>SQLITE_DB_PATH</code></td><td>No</td><td><code>data/switchboard.db</code></td><td>Compose overrides this to <code>/app/data/switchboard.db</code>.</td></tr>
-            <tr><td><code>PORT</code></td><td>No</td><td><code>8000</code></td><td>Listen port <em>inside</em> the container.</td></tr>
-            <tr><td><code>HOST</code></td><td>No</td><td><code>0.0.0.0</code></td><td>Bind address.</td></tr>
+            <tr><td><code>PORT</code></td><td>No</td><td><code>8000</code></td><td>Only for <code>python -m gateway.main</code>. Docker and the <code>uvicorn</code> command set the port themselves.</td></tr>
+            <tr><td><code>HOST</code></td><td>No</td><td><code>0.0.0.0</code></td><td>Same.</td></tr>
           </tbody>
         </table>
       </div>
@@ -490,7 +512,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <p>
         These control the ports published on your machine by Compose.
         <span class="inline">setup.sh</span> sets them automatically, remapping any that are already
-        in use; set them yourself to pin a service.
+        in use; set them yourself to pin a service. Redis is not published to the host.
       </p>
       <div class="tablewrap">
         <table>
@@ -498,7 +520,6 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <tbody>
             <tr><td><code>GATEWAY_PORT</code></td><td><code>8000</code></td><td>Gateway</td></tr>
             <tr><td><code>ADMIN_UI_PORT</code></td><td><code>3000</code></td><td>Control panel</td></tr>
-            <tr><td><code>REDIS_PORT</code></td><td><code>6379</code></td><td>Redis</td></tr>
             <tr><td><code>PROMETHEUS_PORT</code></td><td><code>9090</code></td><td>Prometheus</td></tr>
             <tr><td><code>GRAFANA_PORT</code></td><td><code>3001</code></td><td>Grafana</td></tr>
           </tbody>
@@ -538,8 +559,8 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h4>Clearing the cache</h4>
       <div class="code">
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
-<pre><code><span class="t-cmd">docker</span> compose exec redis redis-cli --scan --pattern <span class="t-str">'nexus:cache:*'</span> \
-  | xargs -r <span class="t-cmd">docker</span> compose exec -T redis redis-cli DEL</code></pre>
+<pre><code><span class="t-com"># Redis holds nothing but the cache</span>
+<span class="t-cmd">docker</span> compose exec -e REDISCLI_AUTH=<span class="t-str">"$(sed -n 's/^REDIS_PASSWORD=//p' .env)"</span> redis redis-cli FLUSHDB</code></pre>
       </div>
 
       <h3 id="routing">Routing &amp; key rotation</h3>
@@ -549,7 +570,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         <li><span class="inline">SWITCHBOARD_PROVIDER</span> from the environment.</li>
         <li><span class="inline">groq</span> as the final fallback.</li>
       </ol>
-      <p>An unrecognised name raises immediately rather than silently falling back.</p>
+      <p>An unrecognised name returns <span class="inline">502</span> rather than silently falling back.</p>
 
       <h4>Key selection</h4>
       <p>
@@ -557,7 +578,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         provider like this:
       </p>
       <ol class="plain">
-        <li>Keys never used before, where <span class="inline">rate_limit_remaining_tokens IS NULL</span>, are treated as unlimited and preferred.</li>
+        <li>Keys never used before, where <span class="inline">rate_limit_remaining_tokens IS NULL</span>, are treated as unlimited and preferred. Anthropic keys stay in this state, because their quota is not tracked.</li>
         <li>Then keys with remaining tokens above <span class="inline">MIN_TOKENS_THRESHOLD</span> (<b>100</b>), highest remaining first.</li>
         <li>If every key is below the threshold, the one with the soonest reset is used anyway, with a warning logged.</li>
       </ol>
@@ -570,7 +591,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
             <tr><td><code>429</code></td><td>Key marked exhausted (reset defaults to 60s ahead), <code>switchboard_key_switches_total</code> increments, next key tried.</td></tr>
             <tr><td><code>401</code></td><td>Key <b>disabled permanently</b> in the database, next key tried.</td></tr>
             <tr><td><code>5xx</code></td><td>Next key tried; the key is left enabled.</td></tr>
-            <tr><td>Other <code>4xx</code></td><td>Not retried. Raised straight to the caller.</td></tr>
+            <tr><td>Other <code>4xx</code></td><td>Not retried. The provider's status and message are passed to the caller.</td></tr>
             <tr><td>All keys tried</td><td>The gateway returns <code>502 Bad Gateway</code> with the last error attached.</td></tr>
           </tbody>
         </table>
@@ -592,15 +613,25 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       </p>
 
       <h3 id="security">Auth &amp; exposure</h3>
+      <p>
+        Every route except <span class="inline">/health</span> and the empty
+        <span class="inline">/docs</span> page needs an
+        <span class="inline">Authorization: Bearer</span> token. A missing token gets
+        <span class="inline">401</span>, a wrong one <span class="inline">403</span>.
+      </p>
+      <ul>
+        <li><b><code>CLIENT_TOKENS</code></b> open <span class="inline">/v1/*</span> only. Give these to applications.</li>
+        <li><b><code>ADMIN_TOKENS</code></b> open everything, including <span class="inline">/admin/*</span> and <span class="inline">/metrics</span>. The control panel needs one.</li>
+      </ul>
+      <p>
+        Both are comma-separated lists, so you can rotate without downtime: add the new token, move
+        callers over, then remove the old one. The gateway refuses to start if either is empty.
+      </p>
       <div class="note note--warn">
-        <b>There is no caller authentication.</b> <span class="inline">/v1/chat/completions</span>
-        and every <span class="inline">/admin/*</span> endpoint are open to anyone who can reach the
-        port, and CORS is configured with
-        <span class="inline">allow_origins=["*"]</span>. Treat SwitchBoard as a service for a trusted
-        network only: bind it to localhost, or put an authenticating reverse proxy in front of it
-        before it is reachable from anywhere else.
+        <b>Add TLS before exposing it.</b> The gateway speaks plain HTTP, so tokens are readable in
+        transit. Put a reverse proxy that terminates TLS in front of it.
       </div>
-      <p>What the gateway <em>does</em> protect:</p>
+      <p>It also protects:</p>
       <ul>
         <li><b>Keys at rest.</b> Provider credentials are Fernet-encrypted (AES-128-CBC with HMAC) before insertion into SQLite and decrypted only at the moment a request is sent.</li>
         <li><b>Keys in responses.</b> <span class="inline">/admin/keys</span> and <span class="inline">/admin/stats</span> return masked values: first four and last four characters only.</li>
@@ -608,8 +639,8 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       </ul>
       <p>Two further deployment notes from <span class="inline">docker-compose.yml</span>:</p>
       <ul>
-        <li>The gateway service bind-mounts the project directory as <span class="inline">.:/app</span>. That is convenient for development but means container code follows your working tree; pin an image build for anything long-lived.</li>
-        <li>Redis is published on the host at <span class="inline">REDIS_PORT</span> with no password. Remove that port mapping if the host is not private.</li>
+        <li>The project directory is not mounted into the gateway container, because it holds <span class="inline">.env</span>. After changing code, rebuild with <span class="inline">docker compose up -d --build</span>.</li>
+        <li>Redis is password-protected and not published on the host.</li>
       </ul>
     </section>
 
@@ -619,8 +650,8 @@ response = client.chat.completions.<span class="t-fn">create</span>(
     <section id="admin">
       <h2>Admin API</h2>
       <p>
-        Mounted under <span class="inline">/admin</span>. Interactive documentation for every
-        endpoint is generated at <span class="inline">/docs</span>.
+        Mounted under <span class="inline">/admin</span>. Every endpoint needs an admin token.
+        Interactive documentation is at <span class="inline">/docs</span>, which asks for the token.
       </p>
       <div class="tablewrap">
         <table>
@@ -642,32 +673,46 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h3 id="admin-examples">Examples</h3>
       <div class="code">
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
-<pre><code><span class="t-com"># add a key</span>
+<pre><code><span class="t-com"># one entry of ADMIN_TOKENS, which is a comma-separated list</span>
+ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
+
+<span class="t-com"># add a key</span>
 <span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/keys \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{"provider": "groq", "api_key": "gsk_...", "label": "personal-key"}'</span>
 
 <span class="t-com"># add your own OpenAI-compatible provider, then add a key for it</span>
 <span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/providers \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'</span>
 
 <span class="t-com"># take a key out of rotation without deleting it</span>
 <span class="t-cmd">curl</span> -X PATCH http://localhost:8000/admin/keys/3 \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{"is_enabled": false}'</span>
 
 <span class="t-com"># who has quota left?</span>
-<span class="t-cmd">curl</span> http://localhost:8000/admin/providers</code></pre>
+<span class="t-cmd">curl</span> http://localhost:8000/admin/providers \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
       </div>
+      <p>
+        <span class="inline">base_url</span> is the one you would give an OpenAI client, and it cannot
+        be edited later. A server that needs no key still needs a placeholder one, such as
+        <span class="inline">none</span>. In Docker, use
+        <span class="inline">host.docker.internal</span> instead of <span class="inline">localhost</span>
+        for a server on the same machine.
+      </p>
 
       <h3 id="admin-ui">Control panel</h3>
       <p>
         A static dashboard ships as the <span class="inline">admin-ui</span> service on port 3000,
         a single <span class="inline">vis/index.html</span> served by nginx, which reverse-proxies
-        <span class="inline">/v1/</span>, <span class="inline">/admin/</span>,
-        <span class="inline">/health</span> and <span class="inline">/metrics</span> to the gateway
-        over the Compose network. Because everything is same-origin there, the panel can read the
+        <span class="inline">/v1/</span>, <span class="inline">/admin/</span> and
+        <span class="inline">/health</span> to the gateway
+        over the Compose network. It asks for an admin token. Because everything is same-origin there, the panel can read the
         <span class="inline">X-Cache</span> and <span class="inline">X-Provider</span> headers
         directly.
       </p>
@@ -681,8 +726,8 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 
       <h3 id="metrics">Metrics</h3>
       <p>
-        The gateway exposes <span class="inline">/metrics</span> in Prometheus text format. Seven
-        SwitchBoard metric families are defined in <span class="inline">core/metrics.py</span>,
+        The gateway exposes <span class="inline">/metrics</span> in Prometheus text format, behind an
+        admin token. Seven SwitchBoard metric families are defined in <span class="inline">core/metrics.py</span>,
         alongside standard HTTP metrics contributed automatically by
         <span class="inline">prometheus-fastapi-instrumentator</span>.
       </p>
@@ -691,9 +736,9 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <thead><tr><th scope="col">Metric</th><th scope="col">Type</th><th scope="col">Labels</th><th scope="col">Description</th></tr></thead>
           <tbody>
             <tr><td><code>switchboard_cache_hits_total</code></td><td>Counter</td><td>none</td><td>Semantic cache hits.</td></tr>
-            <tr><td><code>switchboard_cache_misses_total</code></td><td>Counter</td><td>none</td><td>Semantic cache misses.</td></tr>
-            <tr><td><code>switchboard_provider_requests_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>status</code></td><td>Requests per provider and key. Status is one of <code>success</code>, <code>rate_limited</code>, <code>auth_error</code>, <code>server_error</code>, <code>client_error</code>, <code>error</code>.</td></tr>
-            <tr><td><code>switchboard_provider_latency_seconds</code></td><td>Histogram</td><td><code>provider</code></td><td>Provider latency. Buckets: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30s.</td></tr>
+            <tr><td><code>switchboard_cache_misses_total</code></td><td>Counter</td><td>none</td><td>Requests the cache did not answer, including streams and others that skip it.</td></tr>
+            <tr><td><code>switchboard_provider_requests_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>status</code></td><td>Requests per provider and key. Status is one of <code>success</code>, <code>rate_limited</code>, <code>auth_error</code>, <code>server_error</code>, <code>client_error</code>, <code>error</code>, <code>cancelled</code>.</td></tr>
+            <tr><td><code>switchboard_provider_latency_seconds</code></td><td>Histogram</td><td><code>provider</code></td><td>Provider latency. Buckets: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120s.</td></tr>
             <tr><td><code>switchboard_key_switches_total</code></td><td>Counter</td><td>none</td><td>Times the router moved to a different key mid-request.</td></tr>
             <tr><td><code>switchboard_tokens_processed_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>direction</code></td><td>Tokens processed per provider and key, split into <code>input</code> and <code>output</code>.</td></tr>
             <tr><td><code>switchboard_active_keys</code></td><td>Gauge</td><td><code>provider</code></td><td>Enabled keys per provider, set at startup.</td></tr>
@@ -713,7 +758,9 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         <span class="inline">prometheus/prometheus.yml</span> defines a single scrape job,
         <span class="inline">switchboard-gateway</span>, hitting
         <span class="inline">gateway:8000/metrics</span> every 15 seconds and attaching a
-        <span class="inline">service="switchboard"</span> label.
+        <span class="inline">service="switchboard"</span> label. It authenticates with the first
+        admin token, which <span class="inline">setup.sh</span> writes to
+        <span class="inline">prometheus/scrape_token</span>.
       </p>
       <div class="code">
         <div class="code__bar"><span class="code__lang">yaml</span><button class="code__copy" type="button">Copy</button></div>
@@ -724,6 +771,9 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 <span class="t-kw">scrape_configs</span>:
   - job_name: <span class="t-str">"switchboard-gateway"</span>
     metrics_path: <span class="t-str">"/metrics"</span>
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/scrape_token
     static_configs:
       - targets: [<span class="t-str">"gateway:8000"</span>]
         labels:
@@ -775,10 +825,10 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 
       <h3 id="lifecycle">Request lifecycle</h3>
       <ol class="plain">
-        <li><b>Validation.</b> The body is parsed into <span class="inline">ChatCompletionRequest</span>. Unknown providers are rejected before any network call.</li>
+        <li><b>Authentication and validation.</b> The bearer token is checked, then the body is parsed into <span class="inline">ChatCompletionRequest</span>.</li>
         <li><b>Cache read.</b> Streams and requests with tools or content parts skip the cache. For the rest, message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
         <li><b>Hit.</b> At <span class="inline">≥ 0.90</span> the stored <span class="inline">ChatCompletionResponse</span> is returned with <span class="inline">X-Cache: HIT</span> and the similarity score. No provider is contacted. A failure anywhere in this path is logged as a warning and treated as a miss; the cache can never take the gateway down.</li>
-        <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, loads every enabled key for it, and starts with the best-quota key.</li>
+        <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, rejecting an unknown name, loads every enabled key for it, and starts with the best-quota key.</li>
         <li><b>Provider call.</b> The adapter posts over HTTPX and maps the vendor's reply onto the unified schema. Anthropic requests are translated: system messages become the top-level <span class="inline">system</span> field, and tools, tool results and images are converted both ways.</li>
         <li><b>Bookkeeping.</b> <span class="inline">x-ratelimit-*</span> headers update the key's row, an absolute reset timestamp is computed from Groq-style durations such as <span class="inline">1m6s</span>, per-minute usage buckets increment, and the four provider metrics record the outcome.</li>
         <li><b>Cache write.</b> The response is stored with its embedding and the model, provider and parameters it was made with, for one hour. A write failure is logged and the response is still returned.</li>
@@ -827,23 +877,26 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         <table>
           <thead><tr><th scope="col">File</th><th scope="col">Covers</th></tr></thead>
           <tbody>
+            <tr><td><code>tests/test_auth.py</code></td><td>Token parsing and the two scopes.</td></tr>
             <tr><td><code>tests/test_admin_api.py</code></td><td>Admin CRUD endpoints.</td></tr>
             <tr><td><code>tests/test_key_manager.py</code></td><td>Encryption, rotation, rate-limit parsing.</td></tr>
             <tr><td><code>tests/test_routing.py</code></td><td>Router failover and key selection.</td></tr>
             <tr><td><code>tests/test_semantic_cache.py</code></td><td>Embedding-based cache logic.</td></tr>
             <tr><td><code>tests/test_provider_routing.py</code></td><td>Provider selection via the request body.</td></tr>
+            <tr><td><code>tests/test_custom_providers.py</code></td><td>Adding, using and deleting custom providers.</td></tr>
             <tr><td><code>tests/test_chat_parameters.py</code></td><td>Tools, content parts, parameter forwarding, Anthropic translation.</td></tr>
             <tr><td><code>tests/test_streaming.py</code></td><td>SSE streaming, mid-stream failures, client disconnects.</td></tr>
             <tr><td><code>tests/test_usage_tracking.py</code></td><td>Per-key usage buckets and aggregation.</td></tr>
-            <tr><td><code>tests/test_token_exhaustion.py</code></td><td>Rate-limit exhaustion scenarios.</td></tr>
+            <tr><td><code>tests/test_token_exhaustion.py</code></td><td>The key-rotation load generator.</td></tr>
+            <tr><td><code>tests/test_docs.py</code></td><td>That the docs match the code.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>Writing new tests:</b> each test module points
-        <span class="inline">os.environ["SQLITE_DB_PATH"]</span> at a temporary directory and sets a
-        fresh <span class="inline">ENCRYPTION_KEY</span> <em>before</em> importing any application
-        module. Settings are read at import time, so following that order matters.
+        <b>Writing new tests:</b> no API key or Redis is needed.
+        <span class="inline">tests/conftest.py</span> sets up a temporary database, secrets and tokens
+        before anything imports the application, and has fixtures for authenticated clients and for a
+        fake provider network.
       </div>
     </section>
 
@@ -857,10 +910,11 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 <pre><code>switchboard/
 ├── gateway/
 │   ├── main.py                 <span class="t-com"># FastAPI app, lifespan, /v1/chat/completions</span>
-│   └── admin.py                <span class="t-com"># Admin API router (/admin/*)</span>
+│   ├── admin.py                <span class="t-com"># Admin API router (/admin/*)</span>
+│   └── auth.py                 <span class="t-com"># Bearer tokens, two scopes</span>
 ├── core/
 │   ├── config.py               <span class="t-com"># Pydantic settings (env vars)</span>
-│   ├── database.py             <span class="t-com"># SQLite schema, usage buckets, cleanup</span>
+│   ├── database.py             <span class="t-com"># SQLite schema, custom providers, usage buckets</span>
 │   ├── key_manager.py          <span class="t-com"># Key CRUD, Fernet, rate-limit ledger</span>
 │   ├── metrics.py              <span class="t-com"># Prometheus metric definitions</span>
 │   └── schemas.py              <span class="t-com"># Pydantic request/response models</span>
@@ -868,7 +922,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 │   └── router.py               <span class="t-com"># Key-availability routing + failover</span>
 ├── providers/
 │   ├── base.py                 <span class="t-com"># Abstract LLMProvider interface</span>
-│   ├── openai_compat.py        <span class="t-com"># Shared by the next two</span>
+│   ├── openai_compat.py        <span class="t-com"># Shared by Groq, Google and custom providers</span>
 │   ├── groq_provider.py
 │   ├── google_provider.py
 │   └── anthropic_provider.py
@@ -883,7 +937,10 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 │   ├── dashboards/             <span class="t-com"># Pre-built dashboard JSON</span>
 │   └── provisioning/           <span class="t-com"># Datasource + dashboard provisioning</span>
 ├── site/                       <span class="t-com"># This documentation site</span>
+├── docs/                       <span class="t-com"># Reference documentation</span>
+├── scripts/                    <span class="t-com"># Hardening check, load generator</span>
 ├── tests/
+├── .env.example                <span class="t-com"># Every setting, with comments</span>
 ├── docker-compose.yml
 ├── Dockerfile
 ├── requirements.txt
@@ -898,7 +955,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
     <section id="limits">
       <h2>Limitations</h2>
       <p>
-        Known constraints in <span class="inline">v0.2.0</span>, stated plainly so you can decide
+        Known constraints, stated plainly so you can decide
         where this fits.
       </p>
 
@@ -907,7 +964,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         <span class="inline">stream: true</span> returns server-sent events in the OpenAI chunk
         format, ending with <span class="inline">data: [DONE]</span>. Key failover happens only
         before the first chunk. If the provider fails after that, or stops without a finish reason,
-        the stream ends with <span class="inline">{"error": {"message": "...", "type": "upstream_error"}}</span>
+        the stream ends with an <span class="inline">error</span> event
         and no <span class="inline">[DONE]</span>, and the client has to retry. Streams bypass the
         semantic cache.
       </p>
@@ -921,10 +978,10 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         intended replacement.
       </p>
 
-      <h3 id="limit-auth">No authentication</h3>
+      <h3 id="limit-rate">No per-caller rate limiting</h3>
       <p>
-        Neither the completions endpoint nor the admin API checks a caller identity, and CORS allows
-        every origin. See <a href="#security">Auth &amp; exposure</a> for what to do about it.
+        A valid client token can use up your entire provider quota. Tokens decide who may call the
+        gateway, not how much.
       </p>
 
       <h3 id="limit-misc">Smaller things</h3>
@@ -932,20 +989,21 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         <li><span class="inline">switchboard_active_keys</span> is set once at startup and does not track keys added later.</li>
         <li>Claude's thinking is not returned, so it cannot be sent back between tool calls.</li>
         <li><span class="inline">get_cost_per_token</span> exists on the provider interface but returns rough estimates for Groq and zeros elsewhere; nothing consumes it yet.</li>
+        <li>The gateway container runs as root.</li>
+        <li>SQLite allows one writer, so run a single gateway instance per database.</li>
         <li>The cache key prefix is still <span class="inline">nexus:cache:</span>, a leftover from an earlier name.</li>
         <li>Provider requests use a fixed HTTPX timeout, 30 seconds to connect and 120 seconds without receiving data, that is not configurable.</li>
       </ul>
 
       <h3 id="license">License &amp; contributing</h3>
-      <div class="note">
-        <b>No <code>LICENSE</code> file is published in the repository</b>, and there is no
-        <span class="inline">CONTRIBUTING.md</span>. The README states the project is
-        <em>"provided as-is for educational and internal use."</em> Without an explicit license,
-        default copyright applies. Ask the maintainer before redistributing or using it commercially.
-        Contributions go through issues and pull requests; match the conventions already in the
-        codebase, and add tests under <span class="inline">tests/</span> following the temporary-database
-        pattern described above.
-      </div>
+      <p>
+        SwitchBoard is released under the
+        <a href="https://github.com/sankalp-happy/switchboard/blob/main/LICENSE">MIT License</a>.
+        Contributions are welcome under the same terms;
+        <a href="https://github.com/sankalp-happy/switchboard/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>
+        covers setup and tests. Report security problems
+        <a href="https://github.com/sankalp-happy/switchboard/blob/main/SECURITY.md">privately</a>.
+      </p>
       <div class="hero__cta stack-md">
         <a class="btn btn--key" href="https://github.com/sankalp-happy/switchboard/issues">Open an issue</a>
         <a class="btn" href="https://github.com/sankalp-happy/switchboard">Browse the source</a>
@@ -990,7 +1048,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
     </div>
     <div class="foot__bottom">
       <span>© <span data-year>2026</span> SwitchBoard · v0.2.0</span>
-      <span>No <code>LICENSE</code> file is published. The README states the project is provided as-is for educational and internal use.</span>
+      <span><a href="https://github.com/sankalp-happy/switchboard/blob/main/LICENSE">MIT License</a></span>
     </div>
   </div>
 </footer>

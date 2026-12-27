@@ -26,8 +26,8 @@ touched by `setup.sh`.
 
 `Dockerfile`, from `python:3.11-slim` **pinned by digest**
 (`sha256:9c900dea...`) rather than by tag, so a rebuild next month gets the same base CI
-tested against. Dependabot's docker ecosystem proposes the bumps; note that
-`.github/dependabot.yml` explicitly records that it does **not** track this digest pin.
+tested against. Dependabot's docker ecosystem proposes the bumps, tag and digest
+together.
 
 ```
 mkdir /app/data
@@ -126,7 +126,8 @@ Responsibilities:
   another process. Chosen ports are persisted to `.env` so URLs stay stable.
 - Clear orphaned containers from an interrupted earlier run
   (`docker compose down --remove-orphans`). The data volume is never touched.
-- Bring the stack up and wait for every service to report healthy.
+- Bring the stack up and wait for the gateway to report healthy. The other services are checked
+  too, but only produce a warning if they are slow.
 - On failure: write `setup-failure-<timestamp>.log` **first**, then roll back the containers
   it started, so a failed install leaves no ports occupied and you still have the evidence.
 
@@ -137,17 +138,19 @@ Flags: `--minimal` (gateway + Redis + admin UI only), `--yes`, `--rebuild`, `--d
 
 ```bash
 curl http://localhost:8000/health          # no token needed
-./scripts/verify-hardening.sh              # reads ADMIN_TOKENS and CLIENT_TOKENS from env
+./scripts/verify-hardening.sh              # reads tokens and ports from .env
 ```
 
-`verify-hardening.sh` asserts the repo is not bind-mounted into the gateway container, that
-`/metrics` refuses a client token, that Grafana requires a login, and that CORS does not
-send credentials cross-origin.
+`verify-hardening.sh` asserts that Redis is not reachable from the host, that the admin API,
+completions, `/openapi.json` and `/metrics` refuse anonymous callers, that a client token cannot
+reach `/admin`, that no CORS headers are sent, that the repo is not bind-mounted, and that
+Grafana requires a login.
 
 ## Upgrading
 
 The database schema is created and migrated by `init_db()` at startup, so upgrading is
-pull-and-restart. Note that a new column added to `SCHEMA_SQL` alone will **not** appear in
+`git pull` and `docker compose up -d --build`. The code is baked into the image, so a restart
+without `--build` keeps running the old version. Note that a new column added to `SCHEMA_SQL` alone will **not** appear in
 an existing database — see the migration section of [data-model.md](data-model.md).
 
 `GRAFANA_ADMIN_PASSWORD` became required after the initial release; a bare
