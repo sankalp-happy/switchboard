@@ -4,9 +4,10 @@ import json
 import math
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 
-from core import client_keys, pricing
+from core import alerts, client_keys, pricing
 from core.schemas import ChatCompletionRequest
 from gateway.auth import Caller
 from gateway.errors import GatewayError
@@ -114,6 +115,22 @@ def prompt_estimate(request: ChatCompletionRequest) -> int:
     return estimate_tokens(size)
 
 
+def _alert_budget(caller: Caller, spent: float) -> None:
+    percent = next((p for p in (100, 80) if spent >= caller.budget_usd * p / 100), None)
+    if percent is None:
+        return
+    period = datetime.now(timezone.utc).strftime(
+        "%Y-%m" if caller.budget_period == "month" else "%Y-%m-%d")
+    alerts.send(
+        # With the amount, so that a raised budget is watched anew.
+        f"budget:{caller.client_key_id}:{period}:{caller.budget_usd}:{percent}",
+        f'Client "{caller.name}" has used {"up" if percent == 100 else f"over {percent}% of"} its '
+        f"budget of ${caller.budget_usd:g} for this {caller.budget_period} (UTC)."
+        + (" Its requests are refused until the next one." if percent == 100 else ""),
+        once=True,
+    )
+
+
 async def check(
     caller: Caller, request: ChatCompletionRequest, route: dict | None = None
 ) -> tuple[int, float] | None:
@@ -149,6 +166,7 @@ async def check(
                 )
             usd = max(usd, price.cost(prompt, reply))
         spent = await client_keys.period_spend(caller.client_key_id, caller.budget_period)
+        _alert_budget(caller, spent)
         if spent >= caller.budget_usd:
             raise GatewayError(
                 429, f"This token has used its budget of ${caller.budget_usd:g} for this "

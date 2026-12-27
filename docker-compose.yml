@@ -26,6 +26,7 @@ services:
       - BREAKER_COOLDOWN_SECONDS=${BREAKER_COOLDOWN_SECONDS:-30}
       - REQUEST_LOG_RETENTION_DAYS=${REQUEST_LOG_RETENTION_DAYS:-90}
       - LOG_FORMAT=${LOG_FORMAT:-text}
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}
     depends_on:
       # Not `service_healthy`: Redis is only a cache, and the gateway serves without it.
       - redis

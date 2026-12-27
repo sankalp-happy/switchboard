@@ -12,6 +12,7 @@ state to Redis if many processes ever serve one deployment.
 import time
 from contextlib import contextmanager
 
+from core import alerts
 from core.config import settings
 from core.metrics import BREAKER_OPEN
 
@@ -50,6 +51,9 @@ class Breaker:
                 self._probe = None
 
     def succeeded(self) -> None:
+        if self._retry_at is not None:
+            alerts.send(f"recovered:{self.provider}",
+                        f'Provider "{self.provider}" is answering again.')
         self.failures = 0
         self._retry_at = self._probe = None
         BREAKER_OPEN.labels(provider=self.provider).set(0)
@@ -57,6 +61,12 @@ class Breaker:
     def failed(self) -> None:
         self.failures += 1
         if self.failures >= settings.BREAKER_FAILURES:
+            if self._retry_at is None:
+                alerts.send(
+                    f"down:{self.provider}",
+                    f'Provider "{self.provider}" is down: {self.failures} requests in a row '
+                    "failed. Routes use their other targets until it recovers.",
+                )
             self._retry_at = time.monotonic() + settings.BREAKER_COOLDOWN_SECONDS
             BREAKER_OPEN.labels(provider=self.provider).set(1)
 

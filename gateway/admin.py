@@ -9,6 +9,8 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import AfterValidator, AnyHttpUrl, BaseModel, StringConstraints
 
+from core import alerts
+from core.config import settings
 from core.key_manager import key_manager
 from core.database import (
     add_provider,
@@ -209,3 +211,13 @@ async def get_stats():
             for k in all_keys
         ],
     }
+
+
+@admin_router.post("/alerts/test")
+async def test_alert():
+    """Send a test message to ALERT_WEBHOOK_URL."""
+    if not settings.ALERT_WEBHOOK_URL:
+        raise HTTPException(status_code=400, detail="ALERT_WEBHOOK_URL is not set.")
+    if problem := await alerts.post("Test message from SwitchBoard. Alerts will arrive here."):
+        raise HTTPException(status_code=502, detail=f"Not delivered: {problem}.")
+    return {"message": "The webhook accepted the test message"}

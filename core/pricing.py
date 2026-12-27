@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 from core.database import get_db
 
-# List prices for text on each vendor's standard tier, all read on 2026-12-27.
+# List prices for text on each vendor's standard tier, read on 2026-12-27 (OpenAI: 2026-12-28).
 # They are only a starting point: operators change them through /admin/prices.
 #
 # Only models whose id and price are both on the vendor's page are here. Groq's Llama
@@ -34,6 +34,22 @@ DEFAULT_PRICES = [
     ("google", "gemini-3.5-flash-lite", 0.30, 2.50, 0.03, None),
     ("google", "gemini-3.1-flash-lite", 0.25, 1.50, 0.025, None),
     ("google", "gemini-2.5-flash-lite", 0.10, 0.40, 0.01, None),
+    # https://developers.openai.com/api/docs/pricing, for a custom provider named `openai`.
+    # Base tier: from GPT-6.3 down to GPT-5.5, prompts over 272k tokens cost 2x input and 1.5x
+    # output. Cache writes are the 30-minute price.
+    ("openai", "gpt-6.3-astra", 8.00, 40.00, 0.40, 10.00),
+    ("openai", "gpt-6.2-sol", 2.00, 10.00, 0.10, 2.50),
+    ("openai", "gpt-6.1-terra", 1.00, 5.00, 0.05, 1.25),
+    ("openai", "gpt-6-luna", 0.10, 0.50, 0.01, 0.125),
+    ("openai", "gpt-5.6-sol", 5.00, 30.00, 0.50, 6.25),
+    ("openai", "gpt-5.6-terra", 2.00, 12.00, 0.20, 2.50),
+    ("openai", "gpt-5.6-luna", 0.20, 1.20, 0.02, 0.25),
+    ("openai", "gpt-5.5", 5.00, 30.00, 0.50, None),
+    ("openai", "gpt-5.4-mini", 0.75, 4.50, 0.075, None),
+    # Embeddings have no output tokens.
+    ("openai", "text-embedding-3-small", 0.02, 0.0, None, None),
+    ("openai", "text-embedding-3-large", 0.13, 0.0, None, None),
+    ("openai", "text-embedding-ada-002", 0.10, 0.0, None, None),
     # https://platform.claude.com/docs/en/about-claude/pricing
     # Cache writes are the 5-minute price.
     ("anthropic", "claude-fable-5-2", 8.00, 40.00, 0.20, 10.00),
