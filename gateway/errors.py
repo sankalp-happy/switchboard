@@ -31,9 +31,10 @@ class GatewayError(Exception):
         error = body.get("error") if isinstance(body, dict) else None
         if not isinstance(error, dict):
             error = {"message": response.text[:500] or f"Provider returned {response.status_code}"}
-        result = cls(response.status_code, "", "upstream_error")
+        # It may quote the key that was refused.
+        message = redact(str(error.get("message") or ""))
+        result = cls(response.status_code, message, "upstream_error")
         if retry_after := response.headers.get("retry-after"):
             result.headers["Retry-After"] = retry_after
-        # It may quote the key that was refused.
-        result.error |= error | {"message": redact(str(error.get("message") or ""))}
+        result.error |= error | {"message": message}
         return result

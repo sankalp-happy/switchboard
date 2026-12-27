@@ -156,6 +156,9 @@ async def test_errors_name_neither_keys_nor_internal_addresses(
     response = await client_scope_client.post("/v1/chat/completions", json={**CHAT, "stream": stream})
     assert response.status_code == (502 if status == 500 else status)
     assert "secret0" not in response.text and "api.groq.com" not in response.text
+    db = await get_db()
+    row = await (await db.execute("SELECT error FROM request_log ORDER BY id DESC")).fetchone()
+    assert row["error"] and row["error"] in response.json()["error"]["message"]
 
 
 @pytest.mark.asyncio

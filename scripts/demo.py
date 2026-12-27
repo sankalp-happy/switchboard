@@ -45,7 +45,9 @@ def seed_and_send(base: str, admin: str, upstream: str) -> None:
         for name, url in (("mock", f"{upstream}/v1"), ("flaky", "http://127.0.0.1:9/v1")):
             call("POST", "providers", name=name, base_url=url)
             call("POST", "keys", provider=name, api_key="demo-key", label=f"{name} demo")
-        call("PUT", "prices", provider="mock", model="mock-small", input_per_mtok=2, output_per_mtok=8)
+        # Both targets of the route, or the client with a budget could not use it.
+        for name, model in (("mock", "mock-small"), ("flaky", "any")):
+            call("PUT", "prices", provider=name, model=model, input_per_mtok=2, output_per_mtok=8)
         call("PUT", "routes/fast", targets=[{"provider": "flaky", "model": "any"},
                                             {"provider": "mock", "model": "mock-small"}])
         apps = [call("POST", "clients", name="support-bot", budget_usd=5)["token"],
