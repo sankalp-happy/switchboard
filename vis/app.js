@@ -315,7 +315,8 @@ function overviewView(data) {
     ['Success rate', percent(requests - errors - rejected, requests), `${num(errors)} failed, ${num(rejected)} rejected`],
     ['Cache hit rate', percent(totals.cache_hits, requests), `${num(totals.cache_hits)} answered from cache`],
     ['Tokens', short((totals.prompt_tokens || 0) + (totals.completion_tokens || 0)),
-      `${short(totals.prompt_tokens)} in, ${short(totals.completion_tokens)} out`],
+      `${short(totals.prompt_tokens)} in, ${short(totals.completion_tokens)} out`
+      + (totals.cached_tokens ? `, ${short(totals.cached_tokens)} read from prompt caches` : '')],
     ['Cost', usd(money(totals.cost_usd)), unpriced ? `${num(unpriced)} without a price` : 'every request priced'],
     ['Saved by cache', usd(totals.saved_usd), 'cost of the cached answers'],
     ['Median latency', ms(totals.latency_p50_ms), 'half were faster'],
@@ -348,12 +349,12 @@ function overviewView(data) {
 
 function breakdown(title, filter, rows = []) {
   return h('div', { class: 'card' }, h('h3', null, title), rows.length ? table(
-    ['Name', ...['Requests', 'Failed', 'Tokens', 'Cost'].map(name => th(name, 'num'))],
+    ['Name', th('Requests', 'num'), th('Failed', 'num'), th('Tokens', 'num opt2'), th('Cost', 'num')],
     rows.map(row => h('tr', { 'data-key': `row ${row.name}` },
       h('td', { class: 'name' }, row.name
         ? h('a', { href: `#requests?${new URLSearchParams({ [filter]: row.name })}` }, row.name) : 'none'),
       h('td', { class: 'num' }, num(row.requests)), h('td', { class: `num ${row.errors ? 'bad' : ''}` }, num(row.errors)),
-      h('td', { class: 'num' }, short(row.tokens)), h('td', { class: 'num' }, usd(row.cost_usd))))) : empty('Nothing yet.'));
+      h('td', { class: 'num opt2' }, short(row.tokens)), h('td', { class: 'num' }, usd(row.cost_usd))))) : empty('Nothing yet.'));
 }
 
 function healthView({ providers }) {
@@ -548,7 +549,7 @@ function requestsView() {
   }
   return [
     table(['Time', 'Status', 'Model', th('Provider', 'opt2'), th('Client', 'opt'), th('Tokens in / out', 'num opt'), th('Cost', 'num opt2'),
-      th('Latency', 'num'), th('First token', 'num opt'), th('Cache', 'opt')],
+      th('Latency', 'num'), th('First token', 'num opt-first'), th('Cache', 'opt-cache')],
       log.rows.flatMap(row => {
         const open = expanded.has(row.id), [cls, text] = STATUS[row.status] || ['', row.status];
         const toggle = event => {
@@ -561,10 +562,11 @@ function requestsView() {
           h('td', { class: `nowrap ${cls}` }, text, row.status !== 'success' && ` ${row.http_status}`),
           h('td', { class: 'name' }, row.model),
           h('td', { class: 'opt2' }, row.provider || 'none'), h('td', { class: 'opt name' }, row.caller_name),
-          h('td', { class: 'num opt' }, `${num(row.prompt_tokens)} / ${num(row.completion_tokens)}`),
+          h('td', { class: 'num opt', title: row.usage_estimated ? 'Estimated' : null },
+            `${row.usage_estimated ? '~' : ''}${num(row.prompt_tokens)} / ${num(row.completion_tokens)}`),
           h('td', { class: 'num opt2' }, usd(row.cost_usd)), h('td', { class: 'num' }, ms(row.latency_ms)),
-          h('td', { class: 'num opt' }, row.ttft_ms == null ? 'n/a' : ms(row.ttft_ms)),
-          h('td', { class: 'opt' }, CACHE[row.cache] || row.cache)),
+          h('td', { class: 'num opt-first' }, row.ttft_ms == null ? 'n/a' : ms(row.ttft_ms)),
+          h('td', { class: 'nowrap opt-cache' }, CACHE[row.cache] || row.cache)),
         open && h('tr', { 'data-key': `d${row.id}`, class: 'detail' }, h('td', { colspan: 10 }, requestDetail(row)))];
       }).filter(Boolean), { class: 'requests' }),
     log.more ? h('button', { class: 'btn more', type: 'button', onclick: loadOlder }, 'Load older')
@@ -575,6 +577,7 @@ function requestsView() {
 function requestDetail(row) {
   const price = row.cost_usd == null && row.provider && row.provider_model
     && h('a', { href: `#prices?${new URLSearchParams({ provider: row.provider, model: row.provider_model })}` }, 'set a price');
+  const guess = text => row.usage_estimated ? `~${text} (estimated)` : text;
   return [
     row.error && h('p', { class: 'form-error' }, row.error),
     h('dl', { class: 'facts' }, facts([
@@ -583,9 +586,11 @@ function requestDetail(row) {
       ['Model used', row.provider_model || 'none'], ['Provider key', row.key_id == null ? 'none' : `#${row.key_id}`],
       ['Provider calls', num(row.attempts)], ['Streamed', row.stream ? 'yes' : 'no'],
       ['First token', row.ttft_ms == null ? 'not measured' : ms(row.ttft_ms)], ['Cache', CACHE[row.cache] || row.cache],
-      ['Tokens in', num(row.prompt_tokens)], ['Tokens out', num(row.completion_tokens)],
-      ['Cost', price ? [UNKNOWN, ', ', price] : usd(row.cost_usd)], row.cache === 'HIT' && ['Saved by cache', usd(row.saved_usd)],
+      ['Tokens in', guess(num(row.prompt_tokens))], ['Read from prompt cache', num(row.cached_tokens)],
+      ['Written to prompt cache', num(row.cache_write_tokens)], ['Tokens out', guess(num(row.completion_tokens))],
+      ['Cost', price ? [UNKNOWN, ', ', price] : row.cost_usd == null ? UNKNOWN : guess(usd(row.cost_usd))], row.cache === 'HIT' && ['Saved by cache', usd(row.saved_usd)],
     ].map(pair => pair && [pair[0], Array.isArray(pair[1]) ? h('span', null, pair[1]) : pair[1]]))),
+    !!row.usage_estimated && h('p', { class: 'hint' }, 'The provider did not report the full usage, for example because the stream was cut off, so the gateway estimated it.'),
   ].filter(Boolean);
 }
 
@@ -645,7 +650,10 @@ function clientDialog(client) {
     field('Name', { name: 'name', value: c.name, required: true, maxlength: 100, wide: true }),
     field('Requests per minute', { name: 'rpm', type: 'number', min: 1, step: 1, value: c.rpm_limit, placeholder: 'No limit' }),
     field('Tokens per minute', { name: 'tpm', type: 'number', min: 1, step: 1, value: c.tpm_limit, placeholder: 'No limit' }),
-    field('Budget in US dollars', { name: 'budget', type: 'number', min: 0, step: 'any', value: c.budget_usd, placeholder: 'No budget' }),
+    field('Budget in US dollars', { name: 'budget', type: 'number', min: 0, step: 'any', value: c.budget_usd, placeholder: 'No budget' }, [
+      'With a budget, this token can only use models that have a price. ',
+      // A new tab, so that what is typed here is not lost.
+      h('a', { href: '#prices', target: '_blank', rel: 'noopener' }, 'See prices (new tab)')]),
     field('Budget resets every', { name: 'period', value: c.budget_period }, null, 'select',
       h('option', { value: 'day' }, 'Day (UTC)'), h('option', { value: 'month' }, 'Month (UTC)')),
     field('Allowed models', { name: 'models', rows: 3, value: (c.allowed_models || []).join('\n'), wide: true, spellcheck: 'false' },
@@ -761,6 +769,23 @@ function routeDialog(route) {
 
 // ---------------------------------------------------------------- Provider keys, custom providers, usage per key
 
+// Each base URL is from the vendor's own docs, read on 2026-12-28.
+const PRESETS = {
+  openai: 'https://api.openai.com/v1',
+  openrouter: 'https://openrouter.ai/api/v1',
+  mistral: 'https://api.mistral.ai/v1',
+  deepseek: 'https://api.deepseek.com',
+  xai: 'https://api.grok.com/v1',
+  together: 'https://api.together.ai/v1',
+  fireworks: 'https://api.fireworks.ai/inference/v1',
+  cerebras: 'https://api.cerebras.ai/v1',
+  ollama: 'http://localhost:11434/v1',
+};
+const PROVIDER_NOTES = {
+  openai: 'Once this provider exists, the model name openai/gpt-oss-120b means OpenAI and no longer Groq\'s model. For Groq\'s, ask for groq/openai/gpt-oss-120b.',
+  ollama: 'For Ollama on your own machine. If the gateway runs in Docker, replace localhost with host.docker.internal. Ollama ignores the API key, but the gateway needs one, so add any text as the key.',
+};
+
 let keys = [];
 const usageSort = { column: 0, up: true };
 
@@ -840,15 +865,17 @@ function usageView(data) {
         patch($('usage-list'), usageView(data));
       } }, name, i === column && (up ? ' ▲' : ' ▼')))),
     rows.map(row => h('tr', { 'data-key': `u${row[0]}` }, row.map((value, i) =>
-      h('td', { class: i > 2 ? 'num' : i === 1 && 'name' }, i > 2 ? num(value) : value === '' ? 'none' : value))))),
+      td(names[i], i > 2 ? 'num' : i === 1 && 'name', i > 2 ? num(value) : value === '' ? 'none' : value)))), { class: 'stack' }),
   ];
 }
 
 // ---------------------------------------------------------------- Prices
 
+let prices = [];
+
 async function loadPrices() {
   const { params } = current;
-  await fill($('prices-list'), () => api('GET', '/admin/prices'), pricesView, 'prices');
+  await fill($('prices-list'), async () => { prices = (await api('GET', '/admin/prices')).prices; }, pricesView, 'prices');
   if (params.get('model') && current.params === params) { // from "set a price" on a request
     history.replaceState(null, '', '#prices');
     current.params = new URLSearchParams();
@@ -856,12 +883,15 @@ async function loadPrices() {
   }
 }
 
-function pricesView({ prices }) {
+const cachePrice = value => value == null ? h('span', { class: 'soft' }, 'as input') : usd(value);
+
+function pricesView() {
   if (!prices.length) return empty('No prices yet. Until you add some, costs show as unknown.');
-  return table(['Provider', 'Model', th('Input per million', 'num'), th('Output per million', 'num'), h('th', null, h('span', { class: 'sr' }, 'Actions'))],
+  return table(['Provider', 'Model', ...['Input', 'Cached input', 'Cache write', 'Output'].map(name => th(name, 'num')), h('th', null, h('span', { class: 'sr' }, 'Actions'))],
     prices.map(p => h('tr', { 'data-key': `${p.provider} ${p.model}` },
       td('Provider', '', p.provider), td('Model', 'name', p.model),
-      td('Input per million', 'num', usd(p.input_per_mtok)), td('Output per million', 'num', usd(p.output_per_mtok)),
+      td('Input', 'num', usd(p.input_per_mtok)), td('Cached input', 'num', cachePrice(p.cached_input_per_mtok)),
+      td('Cache write', 'num', cachePrice(p.cache_write_per_mtok)), td('Output', 'num', usd(p.output_per_mtok)),
       h('td', null, h('div', { class: 'inline' }, button('Edit', () => priceDialog(p, true), `Edit the price of ${p.model}`),
         button('Delete', () => confirmDialog(`Delete the price of ${p.model}?`, `New requests to ${p.model} on ${p.provider} may show an unknown cost.`, 'Delete price', async () => {
           await api('DELETE', `/admin/prices?${new URLSearchParams({ provider: p.provider, model: p.model })}`);
@@ -871,15 +901,25 @@ function pricesView({ prices }) {
 }
 
 function priceDialog(p = {}, edit = false) {
-  const price = (label, name, value) => field(label, { name, type: 'number', min: 0, step: 'any', value, required: true }, 'US dollars per million tokens');
+  const price = (label, name, value, hint = 'US dollars per million tokens', props = { required: true }) =>
+    field(label, { name, type: 'number', min: 0, step: 'any', value, ...props }, hint);
+  const optional = { placeholder: 'Same as input' };
   formDialog(edit ? `Edit the price of ${p.model}` : 'Add a price', edit ? 'Save changes' : 'Add price', h('div', { class: 'fields' },
     field('Provider', { name: 'provider', value: p.provider, readonly: edit, required: true, list: 'provider-options', spellcheck: 'false' }),
     field('Model', { name: 'model', value: p.model, readonly: edit, required: true, list: 'model-options', spellcheck: 'false' }),
-    price('Input', 'input', p.input_per_mtok), price('Output', 'output', p.output_per_mtok)),
+    price('Input', 'input', p.input_per_mtok), price('Output', 'output', p.output_per_mtok),
+    price('Cached input (optional)', 'cached', p.cached_input_per_mtok, 'Read from the provider\'s prompt cache', optional),
+    price('Cache write (optional)', 'write', p.cache_write_per_mtok, 'Stored in the provider\'s prompt cache', optional)),
   async form => {
-    const model = form.model.value.trim();
-    await api('PUT', '/admin/prices', { provider: form.provider.value.trim(), model,
-      input_per_mtok: Number(form.input.value), output_per_mtok: Number(form.output.value) });
+    const provider = form.provider.value.trim().toLowerCase(), model = form.model.value.trim();
+    // Saving replaces the whole price, so adding it again would drop its cache prices unseen.
+    if (!edit && prices.some(p => p.provider === provider && p.model === model)) {
+      throw new ApiError(409, `There is already a price for ${model} on ${provider}. Edit that one instead.`);
+    }
+    // The gateway resets a cache price that is left out, so all four are always sent.
+    await api('PUT', '/admin/prices', { provider, model,
+      input_per_mtok: Number(form.input.value), output_per_mtok: Number(form.output.value),
+      cached_input_per_mtok: optionalNumber(form.cached), cache_write_per_mtok: optionalNumber(form.write) });
     closeDialog();
     toast(`Saved the price of ${model}.`);
     loadPrices();
@@ -1177,10 +1217,25 @@ $('add-key').onsubmit = event => submitting(event, async () => {
   toast(`Added a key for ${provider}.`);
   loadKeys();
 });
+$('ap-preset').append(...Object.keys(PRESETS).map(name => new Option(name)));
+$('ap-preset').onchange = () => {
+  const name = $('ap-preset').value;
+  $('ap-name').value = name;
+  $('ap-url').value = PRESETS[name] || '';
+};
+$('add-provider').oninput = $('add-provider').onchange = event => {
+  if (event.target !== $('ap-preset')) $('ap-preset').value = '';
+  showProviderNote();
+};
+const showProviderNote = () => {
+  const name = $('ap-name').value.trim().toLowerCase();
+  $('ap-note').textContent = Object.hasOwn(PROVIDER_NOTES, name) ? PROVIDER_NOTES[name] : '';
+};
 $('add-provider').onsubmit = event => submitting(event, async () => {
   const name = $('ap-name').value.trim().toLowerCase();
   await api('POST', '/admin/providers', { name, base_url: $('ap-url').value.trim() });
   $('add-provider').reset();
+  showProviderNote();
   toast(`Added ${name}. Now add a key for it.`);
   await loadProviders();
   $('ak-provider').value = name;
