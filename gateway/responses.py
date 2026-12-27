@@ -12,6 +12,7 @@ import json
 import logging
 import time
 import uuid
+from functools import partial
 from typing import Any, AsyncIterator, Dict, Iterator, List, Optional, Tuple, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -522,11 +523,8 @@ async def create_response(
     body: ResponsesRequest, http_request: Request, caller: Caller = Depends(require_client)
 ) -> Response:
     limits.check_steering(caller, body.model_extra or {})
-    result = await complete(_chat_request(body), caller, http_request, "/v1/responses")
+    result = await complete(_chat_request(body), caller, http_request, "/v1/responses",
+                            render=partial(_response_body, body))
     if result.stream:
         return EventStreamResponse(_events(result.stream, body), result)
-    try:
-        return JSONResponse(_response_body(body, result.response), headers=result.headers)
-    except GatewayError as e:
-        e.headers |= result.headers
-        raise
+    return JSONResponse(result.body, headers=result.headers)

@@ -12,6 +12,7 @@ import argparse
 import os
 import random
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,8 +46,8 @@ def seed_and_send(base: str, admin: str, upstream: str) -> None:
         for name, url in (("mock", f"{upstream}/v1"), ("flaky", "http://127.0.0.1:9/v1")):
             call("POST", "providers", name=name, base_url=url)
             call("POST", "keys", provider=name, api_key="demo-key", label=f"{name} demo")
-        # Both targets of the route, or the client with a budget could not use it.
-        for name, model in (("mock", "mock-small"), ("flaky", "any")):
+        # Every model used below, because a client with a budget can only use those with a price.
+        for name, model in (("mock", "mock-small"), ("mock", "mock-large"), ("flaky", "any")):
             call("PUT", "prices", provider=name, model=model, input_per_mtok=2, output_per_mtok=8)
         call("PUT", "routes/fast", targets=[{"provider": "flaky", "model": "any"},
                                             {"provider": "mock", "model": "mock-small"}])
@@ -86,6 +87,8 @@ def main() -> None:
         # Last, so it only answers what no route does. nginx does this job in Docker.
         app.mount("/", StaticFiles(directory=ROOT / "vis", html=True))
 
+        # uvicorn hands a SIGTERM on after its own shutdown; this makes it reach `finally`.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit())
         mock = subprocess.Popen([
             sys.executable, str(ROOT / "scripts" / "mock_provider.py"), "--port", str(args.mock_port),
             "--latency-ms", "150", "--error-rate", "0.03", "--rate-limit-rate", "0.03",
