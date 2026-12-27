@@ -157,8 +157,12 @@ async def require_admin(authorization: Optional[str] = Header(None)) -> None:
     _authorize(authorization, ADMIN_TOKENS, "admin")
 
 
-async def require_client(authorization: Optional[str] = Header(None)) -> Caller:
+async def require_client(
+    authorization: Optional[str] = Header(None), x_api_key: Optional[str] = Header(None)
+) -> Caller:
     """Guard for /v1/*. Admin tokens are accepted here too (superset)."""
+    if authorization is None and x_api_key:  # what the Anthropic SDKs send
+        authorization = f"Bearer {x_api_key}"
     token = _authorize(authorization, CLIENT_TOKENS | ADMIN_TOKENS, "client")
     digest = hashlib.sha256(token.encode()).hexdigest()[:12]
     kind = "admin" if _token_matches(token, ADMIN_TOKENS) else "env"

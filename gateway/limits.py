@@ -10,3 +10,8 @@ async def check(caller: Caller, request: ChatCompletionRequest) -> None:
 
 def settle(caller: Caller, tokens: int) -> None:
     """Count the tokens a finished request used towards the caller's tokens per minute."""
+
+
+def model_allowed(caller: Caller, provider: str | None, model: str) -> bool:
+    """Whether the caller may use this model; provider is None for a route alias."""
+    return True
