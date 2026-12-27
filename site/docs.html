@@ -385,8 +385,8 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
             <tr><td><code>temperature</code></td><td>float</td><td>provider's own</td><td>Current Claude models reject values below 1.</td></tr>
             <tr><td><code>tools</code>, <code>tool_choice</code></td><td>array, string or object</td><td>none</td><td>Tool calls come back in <code>message.tool_calls</code>. Requests that use tools bypass the cache.</td></tr>
             <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value.</td></tr>
-            <tr><td><code>provider</code></td><td>string</td><td><code>SWITCHBOARD_PROVIDER</code></td><td><code>groq</code>, <code>google</code> or <code>anthropic</code>.</td></tr>
-            <tr><td>anything else</td><td></td><td></td><td>Forwarded to Groq and Google. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
+            <tr><td><code>provider</code></td><td>string</td><td><code>SWITCHBOARD_PROVIDER</code></td><td><code>groq</code>, <code>google</code>, <code>anthropic</code>, or a provider you added.</td></tr>
+            <tr><td>anything else</td><td></td><td></td><td>Forwarded as is. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
             <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> returns server-sent events. See <a href="#limits">Limitations</a> for what happens when a stream breaks.</td></tr>
           </tbody>
         </table>
@@ -632,6 +632,8 @@ response = client.chat.completions.<span class="t-fn">create</span>(
             <tr><td><code>PATCH</code></td><td><code>/admin/keys/{key_id}</code></td><td>Enable or disable a key. Body: <code>{"is_enabled": true}</code>.</td></tr>
             <tr><td><code>GET</code></td><td><code>/admin/keys/usage</code></td><td>Per-key request and token counts for the last 24 hours and the last minute.</td></tr>
             <tr><td><code>GET</code></td><td><code>/admin/providers</code></td><td>Providers with total keys, enabled keys and keys still holding quota.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/admin/providers</code></td><td>Add an OpenAI-compatible provider. Body: <code>name</code>, <code>base_url</code>.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/providers/{name}</code></td><td>Delete an added provider and all of its keys.</td></tr>
             <tr><td><code>GET</code></td><td><code>/admin/stats</code></td><td>Totals plus full rate-limit state for every key.</td></tr>
           </tbody>
         </table>
@@ -644,6 +646,11 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 <span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/keys \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{"provider": "groq", "api_key": "gsk_...", "label": "personal-key"}'</span>
+
+<span class="t-com"># add your own OpenAI-compatible provider, then add a key for it</span>
+<span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/providers \
+  -H <span class="t-str">"Content-Type: application/json"</span> \
+  -d <span class="t-str">'{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'</span>
 
 <span class="t-com"># take a key out of rotation without deleting it</span>
 <span class="t-cmd">curl</span> -X PATCH http://localhost:8000/admin/keys/3 \
@@ -783,7 +790,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <thead><tr><th scope="col">Table</th><th scope="col">Holds</th></tr></thead>
           <tbody>
             <tr><td><code>api_keys</code></td><td>Encrypted key, provider, label, enabled flag, remaining tokens/requests, reset timestamps, last use.</td></tr>
-            <tr><td><code>provider_config</code></td><td>Per-provider enable flag and base URL override.</td></tr>
+            <tr><td><code>provider_config</code></td><td>Name and base URL of each provider you added.</td></tr>
             <tr><td><code>key_usage_buckets</code></td><td>Per-key, per-minute request and token counts. Cascade-deleted with the key; pruned past 25 hours.</td></tr>
           </tbody>
         </table>

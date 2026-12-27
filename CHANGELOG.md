@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Custom providers.** `POST /admin/providers`, or the dashboard's Key Management tab, adds
+  any OpenAI-compatible service by name and base URL, with no restart. Keys, failover,
+  streaming and metrics work as for the built-in three. `DELETE /admin/providers/{name}`
+  removes one along with its keys.
 - **Streaming.** `stream: true` returns server-sent events in the OpenAI chunk format for all
   three providers; in 0.2.0 it was silently ignored. Keys fail over until the first chunk is
   sent. After that a failure, or a stream that ends without a finish reason, reaches the
@@ -25,6 +29,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`POST /admin/keys` returns 400 for a provider that does not exist.** It used to store the
+  key, and every request to that provider then failed. The dashboard offered two such
+  providers, OpenAI and Local; its list now comes from the gateway.
+- **`GET /admin/providers` lists every provider**, including those without keys, with the
+  `base_url` of custom ones.
+- **An unknown `SWITCHBOARD_PROVIDER` is logged at startup** instead of stopping the gateway,
+  since it may name a custom provider that is yet to be added.
 - **`temperature` no longer defaults to 0.7.** Unset now means the provider's default.
   Anthropic requests used to be sent 0.7, which current Claude models reject.
 - **A provider's 4xx response is passed on** with its status and message, in the OpenAI

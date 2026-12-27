@@ -53,6 +53,11 @@ async def lifespan(app: FastAPI):
     """Startup: init DB, seed keys, probe Redis, update gauge."""
     await init_db()
     await key_manager.seed_from_env()
+    # Not fatal: a custom default can only be added while the gateway is running.
+    try:
+        await router.resolve_provider(router.provider_name)
+    except ValueError as e:
+        logger.error("SWITCHBOARD_PROVIDER: %s", e)
     # Update active keys gauge
     keys = await key_manager.list_keys()
     providers_seen: dict = {}

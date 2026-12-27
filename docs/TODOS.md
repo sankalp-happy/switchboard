@@ -70,7 +70,7 @@ limit against.
 rather than callers: `core/key_manager.py` parses provider rate-limit headers into
 `rate_limit_remaining_tokens` / `rate_limit_remaining_requests`, and `core/database.py`
 maintains usage buckets queryable via `get_usage_stats(minutes=...)` with a background
-cleanup task at `gateway/main.py:109-120`. Redis is already a dependency and is the natural
+cleanup task at `gateway/main.py:114-125`. Redis is already a dependency and is the natural
 counter store.
 
 Open policy question: one global limit, or per-token limits configured alongside the token

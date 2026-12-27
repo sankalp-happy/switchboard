@@ -1119,11 +1119,6 @@ body::after {
           <div class="form-group">
             <label class="form-label" for="ak-provider">Provider</label>
             <select class="form-select" id="ak-provider">
-              <option value="groq">Groq</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="google">Google</option>
-              <option value="local">Local</option>
             </select>
           </div>
           <div class="form-group">
@@ -1136,6 +1131,29 @@ body::after {
           <input class="form-input" id="ak-key" type="password" placeholder="sk-…">
         </div>
         <button class="btn btn-primary" id="btn-add-key">Add Key</button>
+      </div>
+
+      <!-- Custom providers -->
+      <div class="card riveted" style="max-width: 640px; margin-bottom: var(--space-xl);">
+        <div class="section-subtitle">Custom Providers</div>
+        <p style="font-size:0.82rem; color:var(--text-secondary); margin-bottom:var(--space-md);">
+          Add any service with an OpenAI-compatible API, then add a key for it above.
+        </p>
+        <form id="add-provider-form">
+          <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="ap-name">Name</label>
+              <input class="form-input" id="ap-name" type="text" placeholder="e.g. mistral" required
+                     maxlength="32" pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" title="Letters, numbers, - and _">
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="ap-url">Base URL</label>
+              <input class="form-input" id="ap-url" type="url" placeholder="https://api.mistral.ai/v1" required>
+            </div>
+          </div>
+          <button class="btn btn-primary" type="submit">Add Provider</button>
+        </form>
+        <div id="provider-list" style="margin-top: var(--space-md);"></div>
       </div>
 
       <div class="divider"></div>
@@ -1595,6 +1613,56 @@ async function sendQuery() {
 function initKeys() {
   $('#btn-add-key').addEventListener('click', addKey);
   $('#btn-refresh-keys').addEventListener('click', loadKeys);
+  $('#add-provider-form').onsubmit = addProvider;
+}
+
+async function loadProviders() {
+  const res = await api('GET', '/admin/providers');
+  if (!res.ok) return;
+  const { providers } = await res.json();
+
+  const select = $('#ak-provider');
+  const selected = select.value;
+  select.replaceChildren(...providers.map(p => new Option(p.provider)));
+  if (providers.some(p => p.provider === selected)) select.value = selected;
+
+  $('#provider-list').replaceChildren(...providers.filter(p => p.base_url).map(p => {
+    const row = document.createElement('div');
+    row.className = 'key-item';
+    row.innerHTML = `
+      <div class="key-header" style="cursor:default;">
+        ${providerBadge(p.provider)}
+        <span class="key-masked" style="overflow-wrap:anywhere;"></span>
+        <div class="key-actions">
+          <button class="btn btn-danger btn-sm" aria-label="Delete provider ${p.provider}">✕</button>
+        </div>
+      </div>`;
+    $('.key-masked', row).textContent = p.base_url;
+    $('button', row).onclick = () => deleteProvider(p);
+    return row;
+  }));
+}
+
+async function addProvider(event) {
+  event.preventDefault();
+  const name = $('#ap-name').value.trim().toLowerCase();
+  try {
+    const res = await api('POST', '/admin/providers', { name, base_url: $('#ap-url').value.trim() });
+    if (!res.ok) { toast(`Failed: ${await res.text()}`, 'error'); return; }
+    toast(`Provider added. Now add a key for ${name}.`);
+    event.target.reset();
+    await loadProviders();
+    $('#ak-provider').value = name;
+  } catch (e) { toast(`Request failed: ${e.message}`, 'error'); }
+}
+
+async function deleteProvider({ provider, total_keys }) {
+  if (!confirm(`Delete ${provider} and its ${total_keys} key(s)? This cannot be undone.`)) return;
+  try {
+    const res = await api('DELETE', `/admin/providers/${provider}`);
+    toast(res.ok ? 'Provider deleted' : 'Failed to delete provider', res.ok ? 'success' : 'error');
+    loadKeys();
+  } catch { toast('Request failed', 'error'); }
 }
 
 async function loadKeys() {
@@ -1605,6 +1673,7 @@ async function loadKeys() {
     if (!res.ok) return;
     const data = await res.json();
     state.keys = data.keys || [];
+    await loadProviders();
   } catch { return; }
 
   renderKeys();

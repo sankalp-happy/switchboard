@@ -16,6 +16,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 - **Semantic Caching** — Embedding-based similarity cache (powered by Google Gemini embeddings + Redis) that returns cached responses for semantically similar prompts, saving tokens and latency. Sends prompt text to Google; see [Data handling](#data-handling). Optional — leave `GOOGLE_API_KEY` unset to disable.
 - **Automatic Key Rotation** — Register multiple API keys per provider; the router picks the key with the most remaining quota and automatically fails over on 429 rate limits or auth errors.
 - **Per-Request Provider Selection** — Optionally set `provider` in the request body to target a specific vendor.
+- **Bring Your Own Provider** — Groq, Google and Anthropic are built in. Add any other OpenAI-compatible service with a name and a base URL; see [Add your own provider](#add-your-own-provider).
 - **Encrypted Key Storage** — API keys are encrypted at rest with Fernet (AES-128-CBC) and stored in SQLite.
 - **Rate-Limit Awareness** — Parses provider rate-limit headers in real time, tracks per-key quotas, and runs a background sweeper to reset expired windows.
 - **Admin API & Dashboard** — Full CRUD for API keys, provider health summaries, and stats via REST endpoints + a retro-industrial web dashboard (static HTML/CSS/JS served by nginx).
@@ -323,6 +324,8 @@ All admin endpoints are mounted under `/admin` and require an admin token.
 | `PATCH`  | `/admin/keys/{key_id}` | Enable or disable a key                    |
 | `GET`    | `/admin/keys/usage`    | Per-key token usage over a time window     |
 | `GET`    | `/admin/providers`     | List providers with key counts and health  |
+| `POST`   | `/admin/providers`     | Add an OpenAI-compatible provider          |
+| `DELETE` | `/admin/providers/{name}` | Delete an added provider and its keys   |
 | `GET`    | `/admin/stats`         | Key totals and rate-limit status           |
 
 Interactive docs are at `/docs`. The page itself loads without a credential, but the
@@ -341,6 +344,29 @@ curl -X POST http://localhost:8000/admin/keys \
   -H "Content-Type: application/json" \
   -d '{"provider": "groq", "api_key": "gsk_...", "label": "personal-key"}'
 ```
+
+### Add your own provider
+
+Any service with an OpenAI-compatible API works: OpenAI, Mistral, OpenRouter, or a local
+Ollama or vLLM server. Add it on the dashboard's Key Management tab, or with the API. No
+restart is needed.
+
+```bash
+curl -X POST http://localhost:8000/admin/providers \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'
+```
+
+Then add a key for it as above and send `"provider": "mistral"` in requests, or set
+`SWITCHBOARD_PROVIDER=mistral` to make it the default.
+
+- `base_url` is the one you would give an OpenAI client, without `/chat/completions`.
+- A server that needs no key still needs a placeholder one, such as `none`.
+- In Docker, `localhost` is the gateway's own container. Use `host.docker.internal` for a
+  server on the same machine (on Linux, first map it with `extra_hosts` in compose).
+- The URL cannot be edited, so that stored keys are never sent somewhere new. To change it,
+  delete the provider, which deletes its keys, and add it again.
 
 ---
 
@@ -526,7 +552,7 @@ Things SwitchBoard does not currently do. These are known and tracked in
 - **A stream cannot switch keys once it has started.** Failover happens only before the
   first chunk. If the provider fails after that, the stream ends with an `error` event and
   no `[DONE]`, and the client has to retry. Streams are never served from the cache.
-- **OpenAI compatibility depends on the provider.** Groq and Google receive your request
+- **OpenAI compatibility depends on the provider.** Anthropic aside, providers receive your request
   as you sent it, so they accept or reject parameters themselves. Anthropic requests are
   translated, and a parameter with no equivalent (such as `seed`) returns HTTP 400 rather
   than being ignored. Claude's thinking is not returned, so it cannot be sent back between

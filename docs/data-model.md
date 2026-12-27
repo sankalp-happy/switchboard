@@ -82,10 +82,9 @@ Deleting a key deletes its usage history, via the cascade — which only works b
 | `base_url` | TEXT NOT NULL DEFAULT `''` | |
 | `created_at` | TEXT NOT NULL | |
 
-**This table is currently unused.** Nothing writes to it and nothing reads it; provider base
-URLs are hardcoded in the adapters and the enabled set is the hardcoded registry. It is
-created by `init_db()` and truncated by the test fixture, and that is all. It represents an
-intended future where providers are configurable at runtime.
+One row per provider added through `POST /admin/providers`. The built-in three are in code, not
+here. `is_enabled` is unused. Deleting a provider deletes its `api_keys` rows in the same
+transaction; there is no foreign key, because built-in providers have no row to point at.
 
 ## Migrations
 

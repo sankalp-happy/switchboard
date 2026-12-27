@@ -104,7 +104,8 @@ async def test_router_picks_key_and_calls_provider():
 
     mock_result = _make_provider_result()
 
-    with patch("routing.router.GroqProvider") as MockProvider:
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         router = Router()
         instance = MockProvider.return_value
         instance.generate = AsyncMock(return_value=mock_result)
@@ -122,7 +123,8 @@ async def test_router_records_token_metrics_by_provider_and_key():
     input_before = _token_count("groq", key_id, "input")
     output_before = _token_count("groq", key_id, "output")
 
-    with patch("routing.router.GroqProvider") as MockProvider:
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         router = Router()
         instance = MockProvider.return_value
         instance.generate = AsyncMock(return_value=_make_provider_result())
@@ -158,7 +160,8 @@ async def test_router_switches_key_on_429():
             raise error_429
         return mock_result
 
-    with patch("routing.router.GroqProvider") as MockProvider:
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         router = Router()
         instance = MockProvider.return_value
         instance.generate = AsyncMock(side_effect=side_effect)
@@ -180,7 +183,8 @@ async def test_router_raises_when_all_keys_exhausted():
         "rate limited", request=mock_response_429.request, response=mock_response_429
     )
 
-    with patch("routing.router.GroqProvider") as MockProvider:
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         router = Router()
         instance = MockProvider.return_value
         instance.generate = AsyncMock(side_effect=error_429)
@@ -200,7 +204,8 @@ async def test_router_tries_every_key_when_the_best_is_not_first():
     response_503 = httpx.Response(503, request=httpx.Request("POST", "http://groq"))
     error_503 = httpx.HTTPStatusError("down", request=response_503.request, response=response_503)
 
-    with patch("routing.router.GroqProvider") as MockProvider:
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         MockProvider.return_value.generate = AsyncMock(side_effect=error_503)
 
         with pytest.raises(Exception, match=r"Tried 2 key\(s\)"):

@@ -34,7 +34,7 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
 
 ## Request flow
 
-`gateway/main.py:342-408`, `chat_completions`.
+`gateway/main.py:347-413`, `chat_completions`.
 
 1. **Authenticate.** `Depends(require_client)` runs before the handler body. Unauthenticated
    callers never reach any provider quota. See [auth.md](auth.md).
@@ -73,7 +73,7 @@ request ──► auth ──► parse body ────► cache ──HIT─�
 
 ## Startup flow
 
-`gateway/main.py:51-88`, the `lifespan` context manager.
+`gateway/main.py:51-93`, the `lifespan` context manager.
 
 1. `init_db()` — create the schema if absent, run the lightweight column migration.
 2. `key_manager.seed_from_env()` — if `GROQ_API_KEY` is set *and* there are no `groq` rows
@@ -93,8 +93,8 @@ On shutdown both tasks are cancelled.
 
 | Task | Interval | Defined at | What it does |
 |---|---|---|---|
-| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py:91-103` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
-| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py:106-120` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
+| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py:96-108` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
+| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py:111-125` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
 
 Both loops swallow non-cancellation exceptions and log a warning, so a transient database
 error does not silently kill the task for the lifetime of the process.

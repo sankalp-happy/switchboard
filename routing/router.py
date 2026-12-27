@@ -10,14 +10,15 @@ No cost routing, no strategy matrix. Just:
 import logging
 import time
 from contextlib import aclosing
-from typing import AsyncIterator
+from functools import partial
+from typing import AsyncIterator, Callable
 
 import anyio
 import httpx
 
 from core.schemas import ChatCompletionRequest, ProviderResult
 from core.key_manager import key_manager
-from core.database import record_usage
+from core.database import list_custom_providers, record_usage
 from core.config import settings
 from core.metrics import (
     PROVIDER_REQUESTS,
@@ -25,43 +26,47 @@ from core.metrics import (
     KEY_SWITCHES,
     TOKENS_PROCESSED,
 )
-from providers.base import UnsupportedParameterError
+from providers.base import LLMProvider, UnsupportedParameterError
+from providers.openai_compat import CustomProvider
 from providers.groq_provider import GroqProvider
 from providers.google_provider import GoogleProvider
 from providers.anthropic_provider import AnthropicProvider
 
 logger = logging.getLogger("switchboard.router")
 
+# The rest come from the database; see POST /admin/providers.
+BUILT_IN_PROVIDERS = {
+    "groq": GroqProvider,
+    "google": GoogleProvider,
+    "anthropic": AnthropicProvider,
+}
+
 
 class Router:
     def __init__(self, provider_name: str | None = None):
-        resolved_provider = provider_name or settings.SWITCHBOARD_PROVIDER or "groq"
-        providers = {
-            "groq": GroqProvider,
-            "google": GoogleProvider,
-            "anthropic": AnthropicProvider,
-        }
+        # Not checked here: it may be a custom provider, and the database is not open yet.
+        self.provider_name = provider_name or settings.SWITCHBOARD_PROVIDER or "groq"
 
-        if resolved_provider not in providers:
-            valid = ", ".join(sorted(providers.keys()))
-            raise ValueError(
-                f"Unknown provider '{resolved_provider}'. Valid providers: {valid}"
-            )
-
-        self.provider_name = resolved_provider
-        self.provider_cls = providers[resolved_provider]
-        self.provider_registry = providers
+    async def resolve_provider(self, name: str) -> Callable[..., LLMProvider]:
+        """What to call with `api_key=` to get this provider's adapter."""
+        if name in BUILT_IN_PROVIDERS:
+            return BUILT_IN_PROVIDERS[name]
+        custom = await list_custom_providers()
+        if name in custom:
+            return partial(CustomProvider, name, custom[name])
+        valid = ", ".join(sorted([*BUILT_IN_PROVIDERS, *custom]))
+        raise ValueError(f"Unknown provider '{name}'. Valid providers: {valid}")
 
     async def route_request(self, request: ChatCompletionRequest) -> ProviderResult:
         """
         Try available keys in order of remaining quota.
         Retry with the next key on 429 or rate-limit exhaustion.
         """
-        provider_name, keys = await self._select_keys(request)
+        provider_name, adapter, keys = await self._select_keys(request)
         last_error = None
 
         for attempt, (api_key, key_id) in enumerate(keys):
-            provider = self._provider(provider_name, api_key, key_id, attempt)
+            provider = self._provider(adapter, api_key, key_id, attempt)
             try:
                 result = await provider.generate(request)
                 result.key_id = key_id
@@ -87,12 +92,12 @@ class Router:
         part of an answer, so any failure is raised, including a stream that just stops
         without a finish reason. Closing this generator closes the upstream request.
         """
-        provider_name, keys = await self._select_keys(request)
+        provider_name, adapter, keys = await self._select_keys(request)
         wants_usage = (request.stream_options or {}).get("include_usage")
         last_error = None
 
         for attempt, (api_key, key_id) in enumerate(keys):
-            provider = self._provider(provider_name, api_key, key_id, attempt)
+            provider = self._provider(adapter, api_key, key_id, attempt)
             start = time.time()
             started = False
             usage: dict = {}
@@ -133,12 +138,12 @@ class Router:
 
         raise self._exhausted(provider_name, keys, last_error)
 
-    async def _select_keys(self, request: ChatCompletionRequest) -> tuple[str, list]:
-        """The provider for this request, and its enabled keys in the order to try them."""
+    async def _select_keys(
+        self, request: ChatCompletionRequest
+    ) -> tuple[str, Callable[..., LLMProvider], list]:
+        """This request's provider, its adapter, and its enabled keys in the order to try them."""
         provider_name = request.provider or self.provider_name
-        if provider_name not in self.provider_registry:
-            valid = ", ".join(sorted(self.provider_registry.keys()))
-            raise ValueError(f"Unknown provider '{provider_name}'. Valid providers: {valid}")
+        adapter = await self.resolve_provider(provider_name)
 
         try:
             best = await key_manager.get_available_key(provider_name)
@@ -147,13 +152,16 @@ class Router:
             raise Exception(str(e)) from e
 
         # Best key first, then every other enabled key exactly once.
-        return provider_name, [best] + [key for key in all_keys if key[1] != best[1]]
+        return provider_name, adapter, [best] + [key for key in all_keys if key[1] != best[1]]
 
-    def _provider(self, provider_name: str, api_key: str, key_id: int, attempt: int):
+    @staticmethod
+    def _provider(
+        adapter: Callable[..., LLMProvider], api_key: str, key_id: int, attempt: int
+    ) -> LLMProvider:
         if attempt > 0:
             KEY_SWITCHES.inc()
             logger.info(f"Switched to key id={key_id} (attempt {attempt + 1})")
-        return self.provider_registry[provider_name](api_key=api_key)
+        return adapter(api_key=api_key)
 
     async def _record(
         self, provider_name: str, key_id: int, status: str, latency: float, usage: dict

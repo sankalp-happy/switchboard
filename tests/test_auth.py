@@ -24,7 +24,7 @@ from tests.conftest import (
 
 CHAT_BODY = {"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}
 
-# Every route on the admin router. There are seven — /admin/keys/usage is the
+# Every route on the admin router. There are nine — /admin/keys/usage is the
 # one that is easy to miss when counting.
 ADMIN_ROUTES = [
     ("POST", "/admin/keys"),
@@ -32,6 +32,8 @@ ADMIN_ROUTES = [
     ("DELETE", "/admin/keys/1"),
     ("PATCH", "/admin/keys/1"),
     ("GET", "/admin/providers"),
+    ("POST", "/admin/providers"),
+    ("DELETE", "/admin/providers/x"),
     ("GET", "/admin/keys/usage"),
     ("GET", "/admin/stats"),
 ]
