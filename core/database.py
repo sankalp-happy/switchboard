@@ -101,6 +101,43 @@ async def init_db():
 
 
 # ---------------------------------------------------------------------------
+# Custom providers
+# ---------------------------------------------------------------------------
+
+async def add_provider(name: str, base_url: str) -> bool:
+    """Returns False if the name is taken, or keys are already stored under it."""
+    db = await get_db()
+    # The key check is a security rule: stored keys must never start going to a URL that
+    # was not there when they were added.
+    cursor = await db.execute(
+        """
+        INSERT OR IGNORE INTO provider_config (provider, base_url)
+        SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE provider = ?)
+        """,
+        (name, base_url, name),
+    )
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+async def list_custom_providers() -> dict[str, str]:
+    """{name: base_url} of every provider added through the admin API."""
+    db = await get_db()
+    cursor = await db.execute("SELECT provider, base_url FROM provider_config ORDER BY provider")
+    return {row["provider"]: row["base_url"] for row in await cursor.fetchall()}
+
+
+async def delete_provider(name: str) -> bool:
+    """Delete a custom provider together with its keys. Returns False if there is none."""
+    db = await get_db()
+    cursor = await db.execute("DELETE FROM provider_config WHERE provider = ?", (name,))
+    if cursor.rowcount > 0:
+        await db.execute("DELETE FROM api_keys WHERE provider = ?", (name,))
+    await db.commit()
+    return cursor.rowcount > 0
+
+
+# ---------------------------------------------------------------------------
 # Per-key usage tracking (minute-level buckets)
 # ---------------------------------------------------------------------------
 

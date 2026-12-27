@@ -101,7 +101,7 @@ Two operational consequences:
 - **If the file is missing, Docker creates a directory at that path** and Prometheus fails
   to read it. Run `./setup.sh`; do not create it by hand.
 
-Known gap, flagged inline at `gateway/main.py:238-241`: `/metrics` reuses the admin scope
+Known gap, flagged inline at `gateway/main.py:243-246`: `/metrics` reuses the admin scope
 rather than having a metrics-only one, so the Prometheus container holds a **full admin
 credential**. The suggested fix is a `METRICS_TOKENS` scope in `gateway/auth.py`.
 

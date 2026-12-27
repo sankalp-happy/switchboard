@@ -7,18 +7,20 @@ Base URL is the gateway itself (`http://localhost:8000` by default). Every route
 
 | Method | Path | Guard | Defined at |
 |---|---|---|---|
-| POST | `/v1/chat/completions` | `require_client` | `gateway/main.py:342` |
-| GET | `/health` | none | `gateway/main.py:411` |
-| GET | `/metrics` | `require_admin` | `gateway/main.py:242` |
-| GET | `/openapi.json` | `require_admin` | `gateway/main.py:207` |
-| GET | `/docs` | none (empty shell) | `gateway/main.py:219` |
-| POST | `/admin/keys` | `require_admin` | `gateway/admin.py:44` |
-| GET | `/admin/keys` | `require_admin` | `gateway/admin.py:55` |
-| DELETE | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:62` |
-| PATCH | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:71` |
-| GET | `/admin/keys/usage` | `require_admin` | `gateway/admin.py:103` |
-| GET | `/admin/providers` | `require_admin` | `gateway/admin.py:80` |
-| GET | `/admin/stats` | `require_admin` | `gateway/admin.py:132` |
+| POST | `/v1/chat/completions` | `require_client` | `gateway/main.py:347` |
+| GET | `/health` | none | `gateway/main.py:416` |
+| GET | `/metrics` | `require_admin` | `gateway/main.py:247` |
+| GET | `/openapi.json` | `require_admin` | `gateway/main.py:212` |
+| GET | `/docs` | none (empty shell) | `gateway/main.py:224` |
+| POST | `/admin/keys` | `require_admin` | `gateway/admin.py:65` |
+| GET | `/admin/keys` | `require_admin` | `gateway/admin.py:83` |
+| DELETE | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:90` |
+| PATCH | `/admin/keys/{key_id}` | `require_admin` | `gateway/admin.py:99` |
+| GET | `/admin/keys/usage` | `require_admin` | `gateway/admin.py:158` |
+| GET | `/admin/providers` | `require_admin` | `gateway/admin.py:108` |
+| POST | `/admin/providers` | `require_admin` | `gateway/admin.py:136` |
+| DELETE | `/admin/providers/{name}` | `require_admin` | `gateway/admin.py:149` |
+| GET | `/admin/stats` | `require_admin` | `gateway/admin.py:187` |
 
 `/redoc` is deliberately absent: ReDoc has no clean way to attach an auth header to its
 schema fetch, and the schema is admin-guarded.
@@ -40,7 +42,7 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 | `tools`, `tool_choice`, `parallel_tool_calls` | | unset | OpenAI shape for every provider |
 | `n` | `int?` | unset | 1 to 128. Groq and Anthropic accept only 1 |
 | `stream`, `stream_options` | `bool?`, `object?` | `false` | See [Streaming](#streaming) |
-| `provider` | `str?` | `null` | `groq`, `google`, or `anthropic`. Falls back to `SWITCHBOARD_PROVIDER` |
+| `provider` | `str?` | `null` | `groq`, `google`, `anthropic`, or a custom provider. Falls back to `SWITCHBOARD_PROVIDER` |
 | anything else | | | Kept and passed to the adapter. Never silently dropped |
 
 Groq and Google receive every field as sent and reject what they do not support. Anthropic
@@ -175,7 +177,7 @@ page itself would make it unloadable. Its inline JS prompts for the token, store
 ## Admin API
 
 All routes are mounted under `/admin` with `Depends(require_admin)` declared **on the
-router** (`gateway/admin.py:23`), not on the `include_router()` call — so the guard travels
+router** (`gateway/admin.py:29`), not on the `include_router()` call — so the guard travels
 with the routes through any remount or refactor.
 
 ### POST /admin/keys
@@ -238,15 +240,34 @@ is always fully covered.
 
 ### GET /admin/providers
 
-Aggregates the key list by provider.
+Every provider, built-in and custom, with its key counts. `base_url` is `null` for built-ins.
 
 ```json
-{"providers": [{"provider": "groq", "total_keys": 3, "enabled_keys": 2, "keys_with_quota": 1}]}
+{"providers": [{"provider": "groq", "base_url": null,
+                "total_keys": 3, "enabled_keys": 2, "keys_with_quota": 1}]}
 ```
 
 `keys_with_quota` counts keys whose `rate_limit_remaining_tokens` is `NULL` (never used,
 treated as unlimited) or greater than 100 — the same threshold the router uses. Note it
 counts *all* keys matching that quota condition, including disabled ones.
+
+### POST /admin/providers
+
+Adds an OpenAI-compatible provider. Body `{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}`;
+returns `{"provider": ..., "base_url": ...}` as stored.
+
+- `name`: 1 to 32 letters, digits, `-` or `_`, stored in lowercase.
+- `base_url`: `http` or `https`, with no credentials, query string or fragment. A trailing
+  slash or `/chat/completions` is dropped. Private and local addresses are allowed, because
+  local model servers are a main use.
+
+422 for a malformed name or URL. 409 if the name is already a provider, or if keys are still
+stored under it: together with there being no way to edit a URL, this means a stored key is
+never sent to an address that was not there when it was added.
+
+### DELETE /admin/providers/{name}
+
+`{"message": "Provider and its keys deleted"}`, or 404. Built-in providers cannot be deleted.
 
 ### GET /admin/stats
 

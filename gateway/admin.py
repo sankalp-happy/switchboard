@@ -4,14 +4,20 @@ Mounted at /admin in the gateway.
 """
 
 import logging
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import AfterValidator, AnyHttpUrl, BaseModel, StringConstraints
 
 from core.key_manager import key_manager
-from core.database import get_usage_stats
+from core.database import (
+    add_provider,
+    delete_provider,
+    get_usage_stats,
+    list_custom_providers,
+)
 from gateway.auth import require_admin
+from routing.router import BUILT_IN_PROVIDERS
 
 logger = logging.getLogger("switchboard.admin")
 
@@ -39,11 +45,33 @@ class ToggleKeyRequest(BaseModel):
     is_enabled: bool
 
 
+def _plain_base_url(url: AnyHttpUrl) -> str:
+    if url.username or url.password or url.query or url.fragment:
+        raise ValueError("must not contain credentials, a query string or a fragment")
+    # Accept the full endpoint too; the adapter adds this part itself.
+    return str(url).rstrip("/").removesuffix("/chat/completions")
+
+
+class AddProviderRequest(BaseModel):
+    # Also used as a metric label and in the dashboard's HTML, hence the strict format.
+    name: Annotated[
+        str, StringConstraints(to_lower=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+    ]
+    base_url: Annotated[AnyHttpUrl, AfterValidator(_plain_base_url)]
+
+
 # ---- endpoints ----
 
 @admin_router.post("/keys")
 async def add_key(body: AddKeyRequest):
     """Add a new API key for a provider."""
+    known = [*BUILT_IN_PROVIDERS, *await list_custom_providers()]
+    if body.provider.lower() not in known:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown provider '{body.provider}'. Add it with POST /admin/providers "
+            f"first, or use one of: {', '.join(sorted(known))}",
+        )
     key_id = await key_manager.add_key(
         provider=body.provider,
         api_key=body.api_key,
@@ -79,18 +107,23 @@ async def toggle_key(key_id: int, body: ToggleKeyRequest):
 
 @admin_router.get("/providers")
 async def list_providers():
-    """List providers with key counts and health summary."""
+    """List every provider with key counts and health summary. Built-ins have no base_url."""
     all_keys = await key_manager.list_keys()
-    providers: dict = {}
+    custom = await list_custom_providers()
+    providers = {
+        name: {
+            "provider": name,
+            "base_url": custom.get(name),
+            "total_keys": 0,
+            "enabled_keys": 0,
+            "keys_with_quota": 0,
+        }
+        for name in [*BUILT_IN_PROVIDERS, *custom]
+    }
     for k in all_keys:
         prov = k["provider"]
         if prov not in providers:
-            providers[prov] = {
-                "provider": prov,
-                "total_keys": 0,
-                "enabled_keys": 0,
-                "keys_with_quota": 0,
-            }
+            continue  # stored before unknown providers were rejected; nothing can use it
         providers[prov]["total_keys"] += 1
         if k["is_enabled"]:
             providers[prov]["enabled_keys"] += 1
@@ -98,6 +131,28 @@ async def list_providers():
         if remaining is None or remaining > 100:
             providers[prov]["keys_with_quota"] += 1
     return {"providers": list(providers.values())}
+
+
+@admin_router.post("/providers")
+async def create_provider(body: AddProviderRequest):
+    """Add an OpenAI-compatible provider. Its URL cannot be changed afterwards."""
+    if body.name in BUILT_IN_PROVIDERS or not await add_provider(body.name, body.base_url):
+        raise HTTPException(
+            status_code=409,
+            detail=f"'{body.name}' is already a provider, or still has stored keys. "
+            "Delete those first, or pick another name.",
+        )
+    logger.info(f"Added provider {body.name} at {body.base_url}")
+    return {"provider": body.name, "base_url": body.base_url}
+
+
+@admin_router.delete("/providers/{name}")
+async def remove_provider(name: str):
+    """Delete a custom provider and all of its keys."""
+    if not await delete_provider(name.lower()):
+        raise HTTPException(status_code=404, detail="No custom provider with that name")
+    logger.info(f"Deleted provider {name.lower()} and its keys")
+    return {"message": "Provider and its keys deleted"}
 
 
 @admin_router.get("/keys/usage")

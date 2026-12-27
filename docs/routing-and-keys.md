@@ -56,10 +56,11 @@ regardless of exhaustion state. The router uses it to bound its retry loop.
 ### Provider resolution
 
 The provider is `request.provider` if present, otherwise the router's own default, which is
-`SWITCHBOARD_PROVIDER` (or `"groq"`). An unknown name raises `ValueError` — checked both in
-`__init__` and again per request, because a per-request `provider` bypasses the constructor.
+`SWITCHBOARD_PROVIDER` (or `"groq"`). An unknown name raises `ValueError`. It is
+checked on every request, and once at startup for the default, where it is only logged.
 
-The registry is a plain dict at `routing/router.py:39`:
+`Router.resolve_provider` looks for the name among the built-ins first, then among the custom
+providers in the database. The built-ins are a plain dict at `routing/router.py:38`:
 
 ```python
 {"groq": GroqProvider, "google": GoogleProvider, "anthropic": AnthropicProvider}

@@ -1,7 +1,7 @@
 # Semantic cache
 
 `cache/redis_client.py`, class `RedisCache`. One instance is constructed at module scope in
-`gateway/main.py:247`.
+`gateway/main.py:252`.
 
 The cache matches on **meaning**, not on exact text. Two differently-worded prompts that
 embed close enough together return the same cached response.

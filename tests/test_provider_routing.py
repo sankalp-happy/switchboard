@@ -19,7 +19,7 @@ os.environ["REDIS_URL"] = "redis://localhost:6379/0"
 
 import pytest
 import pytest_asyncio
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from core.database import init_db
 from core.key_manager import key_manager
@@ -76,7 +76,8 @@ async def setup_db():
 
 @pytest.mark.asyncio
 async def test_router_routes_to_requested_provider():
-    with patch("routing.router.GoogleProvider") as MockProvider, patch(
+    MockProvider = MagicMock()
+    with patch.dict("routing.router.BUILT_IN_PROVIDERS", google=MockProvider), patch(
         "routing.router.key_manager.get_available_key",
         new=AsyncMock(return_value=("test_google_key", 1)),
     ), patch(

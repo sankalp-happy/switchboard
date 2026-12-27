@@ -26,7 +26,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-That last command should print something like `165 passed, 1 deselected`. If it
+That last command should print something like `182 passed, 1 deselected`. If it
 does not, that is a bug in the project and not in your setup — please open an issue.
 
 `requirements-dev.txt` pulls in `requirements.txt`, so it is the only file you need.

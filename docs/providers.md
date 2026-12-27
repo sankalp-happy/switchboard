@@ -62,18 +62,21 @@ wins, so a stream that breaks is still counted for what was reported by then.
 
 ## The registry
 
-`routing/router.py:39`:
+`routing/router.py:38`:
 
 ```python
-providers = {
+BUILT_IN_PROVIDERS = {
     "groq": GroqProvider,
     "google": GoogleProvider,
     "anthropic": AnthropicProvider,
 }
 ```
 
+A name that is not built in is looked up in the `provider_config` table on each request, and
+served by `CustomProvider`, the shared OpenAI-compatible adapter with the stored URL.
+
 Names are matched exactly and case-sensitively against `request.provider` or
-`SWITCHBOARD_PROVIDER`. An unknown name raises `ValueError` listing the valid options.
+`SWITCHBOARD_PROVIDER`. Custom names are stored in lowercase. An unknown name raises `ValueError` listing the valid options.
 
 ## Adapter details
 
@@ -154,12 +157,16 @@ The adapter sends `anthropic-version: 2023-06-01`. The newer `2026-10-21` reject
 
 ## Adding a provider
 
+For an OpenAI-compatible vendor you need no code: use
+[`POST /admin/providers`](api-reference.md#post-adminproviders). The steps below are for a
+vendor with its own API format, or one worth building in.
+
 1. **Write the adapter.** For an OpenAI-compatible vendor, subclass `OpenAICompatProvider`
    as `providers/groq_provider.py` does. Otherwise subclass `LLMProvider` and implement its
    abstract methods. In `generate`: time the call, `raise_for_status()`, map the
    response into `ChatCompletionResponse`, collect `x-ratelimit*` headers, and return a
    `ProviderResult` with `provider` set to your registry name and `latency_ms` filled in.
-2. **Register it.** Add it to the dict at `routing/router.py:39`. The name you use there is
+2. **Register it.** Add it to the dict at `routing/router.py:38`. The name you use there is
    what callers pass as `provider` in the request body.
 3. **Add the setting.** A new `<VENDOR>_API_KEY` field on `Settings` in `core/config.py` if
    you want an environment fallback, plus a line in `.env.example` and the compose

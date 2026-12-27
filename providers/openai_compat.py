@@ -73,3 +73,16 @@ class OpenAICompatProvider(LLMProvider):
 
     async def health_check(self) -> bool:
         return bool(self.api_key)
+
+
+class CustomProvider(OpenAICompatProvider):
+    """A provider added at runtime through POST /admin/providers."""
+
+    def __init__(self, name: str, base_url: str, api_key: str):
+        super().__init__(api_key)
+        self.name = name
+        # Stored the way OpenAI clients take it, without the endpoint path.
+        self.base_url = f"{base_url}/chat/completions"
+
+    async def get_cost_per_token(self) -> dict[str, float]:
+        return {"input": 0.0, "output": 0.0}  # unknown
