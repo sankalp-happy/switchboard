@@ -84,6 +84,7 @@ input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--amber); fl
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px }
 .fields .wide { grid-column: 1 / -1 }
 .fields small { display: block; margin-top: 4px; font-size: .8rem; color: var(--soft) }
+.hint:empty { margin: 0 }
 .form-error { color: var(--bad); font-size: .88rem; overflow-wrap: anywhere }
 .form-error:not(:empty) { margin: 0 0 12px }
 
@@ -195,6 +196,7 @@ tr.detail > td { background: var(--sunk) !important; padding: 4px 20px 12px }
 /* ---- Playground ---- */
 .output { min-height: 150px; max-height: 480px; overflow: auto; padding: 14px; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 12px }
 .output:empty::before { content: 'The answer appears here.'; color: var(--soft) }
+#provider-list { margin-top: 14px }
 #play-status { color: var(--soft); font-size: .88rem }
 pre { padding: 14px; margin-bottom: 12px; max-height: 420px; overflow: auto; background: var(--sunk); border: 1px solid var(--line); border-radius: 4px; font-size: .85rem }
 pre .k { color: var(--amber) } pre .n { color: #e39a62 } pre .b { color: var(--good) }
@@ -216,7 +218,10 @@ dialog p:empty { margin: 0 }
 .toasts div { padding: 11px 16px; background: var(--raised); border: 1px solid var(--edge); border-left: 3px solid var(--good); border-radius: 4px; box-shadow: 0 6px 20px #0008; overflow-wrap: anywhere }
 .toasts .bad { border-left-color: var(--mark-errors); color: var(--text) }
 
-@media (max-width: 1100px) { .opt { display: none } }
+/* The requests table drops columns before it gets wider than the page. The details still have them. */
+@media (max-width: 1460px) { .opt-first { display: none } }
+@media (max-width: 1330px) { .opt-cache { display: none } }
+@media (max-width: 1260px) { .opt { display: none } }
 @media (max-width: 860px) {
   .app { display: block }
   .sidebar { position: static; height: auto; padding: 14px 0 0; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 16px; border-right: 0; border-bottom: 1px solid var(--bronze) }
@@ -243,7 +248,10 @@ dialog p:empty { margin: 0 }
   .requests thead { display: none }
   .requests tr.request { display: grid; grid-template-columns: 1fr auto; padding: 5px 0; border-top: 1px solid var(--line) }
   .requests td { padding: 4px 12px; border: 0 !important }
-  .stack, .stack tbody, .stack tr, .stack td { display: block }
+  .card td.name { min-width: 84px }
+  .stack, .stack tbody, .stack td { display: block }
+  .stack tr { display: grid; grid-template-columns: 1fr 1fr }
+  .stack td.name, .stack td:not([data-label]) { grid-column: 1 / -1 }
   .stack thead { display: none }
   .stack tr { padding: 10px 4px }
   .stack tr + tr { border-top: 1px solid var(--line) }

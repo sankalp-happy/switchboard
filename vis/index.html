@@ -122,10 +122,12 @@
           <p class="hint">Add any service with an OpenAI-compatible API, then add a key for it.</p>
           <form id="add-provider">
             <div class="fields">
+              <div class="wide"><label for="ap-preset">Fill in a known service</label><select id="ap-preset"><option value="">Other</option></select></div>
               <div><label for="ap-name">Name</label><input id="ap-name" placeholder="mistral" required maxlength="32"
                 pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" title="Letters, numbers, - and _" spellcheck="false"></div>
               <div><label for="ap-url">Base URL</label><input id="ap-url" type="url" placeholder="https://api.mistral.ai/v1" required></div>
             </div>
+            <p class="hint" id="ap-note" role="status"></p>
             <p class="form-error" role="alert"></p>
             <button class="btn primary" type="submit">Add provider</button>
           </form>
