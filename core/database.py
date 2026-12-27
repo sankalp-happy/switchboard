@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS request_log (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at);
-CREATE INDEX IF NOT EXISTS idx_request_log_client ON request_log(client_key_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_request_log_client ON request_log(client_key_id, created_at, cost_usd);
 """
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ import logging
 
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from core import http
+from core import http, request_log
 from core.config import settings
 from core.database import init_db, cleanup_old_buckets
 from core.key_manager import key_manager
@@ -116,6 +116,7 @@ async def _usage_bucket_cleanup():
             deleted = await cleanup_old_buckets()
             if deleted:
                 logger.info(f"Cleaned up {deleted} old usage bucket(s).")
+            await request_log.delete_expired()
         except asyncio.CancelledError:
             break
         except Exception as e:
