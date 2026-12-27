@@ -47,15 +47,21 @@ class RedisCache:
             logger.error("Error generating embedding: %s", e)
             return None
 
+    def _scope(self, request: ChatCompletionRequest) -> Dict[str, Any]:
+        """
+        Everything besides the messages that can change the output. A cached entry
+        only answers a request whose scope is identical: model, provider, and every
+        parameter the caller set. Parameters are not listed by name, so a new one is
+        never ignored by accident. The gateway resolves the default provider first.
+        """
+        return request.model_dump(
+            mode="json", exclude={"messages", "stream"}, exclude_unset=True, exclude_none=True
+        )
+
     def _generate_key(self, request: ChatCompletionRequest) -> str:
-        """
-        Generate a unique key based on the exact match of the prompt sequence and model.
-        In MVP this is a simple exact match hash.
-        """
-        # Serialize messages to a stable string
-        messages_str = json.dumps([m.model_dump() for m in request.messages], sort_keys=True)
-        # Include model and temperature to ensure distinct caches for different generation params
-        combined = f"{request.model}_{request.temperature}_{messages_str}"
+        """Exact-match hash of scope and messages, so identical requests share one entry."""
+        messages = [m.model_dump(mode="json") for m in request.messages]
+        combined = json.dumps([self._scope(request), messages], sort_keys=True)
         return f"nexus:cache:{hashlib.sha256(combined.encode()).hexdigest()}"
 
     async def get_cached_response(self, request: ChatCompletionRequest) -> Tuple[Optional[ChatCompletionResponse], float]:
@@ -74,6 +80,7 @@ class RedisCache:
         # This is an MVP implementation manually iterating over keys.
         keys = await self.redis_client.keys("nexus:cache:*")
         
+        scope = self._scope(request)
         best_match = None
         highest_similarity = -1.0
         
@@ -84,7 +91,11 @@ class RedisCache:
                 
             try:
                 data_dict = json.loads(cached_data)
-                
+
+                # Entries written before scopes existed have none, so they never match.
+                if data_dict.get("scope") != scope:
+                    continue
+
                 # Extract embedding and calculation similarity
                 if "embedding" in data_dict:
                     cached_embedding = np.array(data_dict["embedding"])
@@ -102,7 +113,7 @@ class RedisCache:
         # 3. If the highest similarity exceeds the threshold, return the cached result
         if best_match and highest_similarity >= self.similarity_threshold:
             logger.debug("Cache hit! Semantic similarity: %.4f", highest_similarity)
-            # The cached item is a specialized format containing "response", "embedding", and "model"
+            # The cached item is a specialized format containing "response", "embedding", and "scope"
             try:
                 # We expect the payload stored inside the "response" key to map to ChatCompletionResponse
                 if "response" in best_match:
@@ -128,7 +139,7 @@ class RedisCache:
         cache_payload = {
             "embedding": request_embedding.tolist(), # list for JSON serialization
             "response": response.model_dump(exclude_unset=True),
-            "original_model": request.model
+            "scope": self._scope(request)
         }
         
         # Exclude unset to avoid bloated JSON

@@ -85,7 +85,7 @@ _NEAR = np.array([0.95, np.sqrt(1 - 0.95**2)])   # cosine 0.95 -> above the 0.9 
 _FAR = np.array([0.50, np.sqrt(1 - 0.50**2)])    # cosine 0.50 -> below the 0.9 gate
 
 
-def _cache_with(stored_embedding, stored_response):
+def _cache_with(stored_embedding, stored_response, scope={"model": "groq-llama-3"}):
     """
     A RedisCache whose Redis is a mock holding exactly one entry.
 
@@ -100,7 +100,7 @@ def _cache_with(stored_embedding, stored_response):
         {
             "embedding": stored_embedding.tolist(),
             "response": stored_response.model_dump(exclude_unset=True),
-            "original_model": "groq-llama-3",
+            "scope": scope,
         }
     )
 
@@ -133,6 +133,84 @@ async def test_semantic_cache_threshold_rejects_distant_match():
 
     assert cached is None, "0.50 similarity must not clear the 0.9 threshold"
     assert similarity == pytest.approx(0.50, abs=1e-6)
+
+
+class _FakeRedis:
+    """Just enough of a Redis to write an entry and read it back."""
+
+    def __init__(self):
+        self.data = {}
+
+    async def setex(self, key, ttl, value):
+        self.data[key] = value
+
+    async def keys(self, pattern):
+        return list(self.data)
+
+    async def get(self, key):
+        return self.data.get(key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [{"model": "big-model"}, {"provider": "google"}, {"temperature": 0.1}],
+    ids=lambda c: next(iter(c)),
+)
+async def test_semantic_cache_only_hits_within_the_same_scope(change):
+    """An identical prompt is still a miss if the model, provider or temperature differs."""
+    base = {
+        "model": "tiny-model",
+        "provider": "groq",
+        "temperature": 0.9,
+        "messages": [{"role": "user", "content": "same prompt"}],
+    }
+    cache = RedisCache()
+    cache.redis_client = _FakeRedis()
+
+    with patch.object(RedisCache, "_get_embedding", return_value=_BASE):
+        await cache.set_cached_response(ChatCompletionRequest(**base), _response("tiny answer"))
+
+        hit, _ = await cache.get_cached_response(ChatCompletionRequest(**base))
+        assert hit.choices[0].message.content == "tiny answer"
+
+        miss, similarity = await cache.get_cached_response(
+            ChatCompletionRequest(**{**base, **change})
+        )
+    assert miss is None
+    assert similarity == -1.0, "nothing in scope, so nothing was compared"
+
+
+@pytest.mark.asyncio
+async def test_semantic_cache_treats_entries_without_a_scope_as_misses():
+    """Entries written by an older version carry no scope and must not match or raise."""
+    cache = _cache_with(_BASE, _response("42"), scope=None)
+
+    with patch.object(RedisCache, "_get_embedding", return_value=_BASE):
+        cached, similarity = await cache.get_cached_response(_request("anything"))
+
+    assert cached is None
+    assert similarity == -1.0
+
+
+@pytest.mark.asyncio
+async def test_omitted_provider_shares_the_cache_with_the_explicit_default(
+    client_scope_client, monkeypatch
+):
+    monkeypatch.setattr(gateway_main.cache, "redis_client", _FakeRedis())
+    monkeypatch.setattr(gateway_main.cache, "_get_embedding", lambda text: _BASE)
+    monkeypatch.setattr(
+        gateway_main.router, "route_request", AsyncMock(return_value=_provider_result())
+    )
+    body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+
+    async def x_cache(**extra):
+        resp = await client_scope_client.post("/v1/chat/completions", json={**body, **extra})
+        return resp.headers["X-Cache"]
+
+    assert await x_cache() == "MISS"
+    assert await x_cache(provider=gateway_main.router.provider_name) == "HIT"
+    assert await x_cache(provider="anthropic") == "MISS"
 
 
 @pytest.mark.asyncio

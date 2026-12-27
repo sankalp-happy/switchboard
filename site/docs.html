@@ -520,9 +520,9 @@ response = client.chat.completions.<span class="t-fn">create</span>(
         </table>
       </div>
       <p>
-        The stored key is a SHA-256 of <span class="inline">model + temperature + messages</span>,
-        so identical prompts at different temperatures occupy different entries. Retrieval, however,
-        scans <em>all</em> keys under the prefix and compares embeddings in Python. See
+        A hit requires the same model, the same provider and the same request parameters; only the
+        prompt may differ. Retrieval scans <em>all</em> keys under the prefix, skips entries that
+        do not qualify, and compares the remaining embeddings in Python. See
         <a href="#limits">Limitations</a> before pointing production traffic at it.
       </p>
       <h4>Turning the cache off</h4>
@@ -766,12 +766,12 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h3 id="lifecycle">Request lifecycle</h3>
       <ol class="plain">
         <li><b>Validation.</b> The body is parsed into <span class="inline">ChatCompletionRequest</span>. Unknown providers are rejected before any network call.</li>
-        <li><b>Cache read.</b> Message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched and scored by cosine similarity; the best score is kept.</li>
+        <li><b>Cache read.</b> Message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
         <li><b>Hit.</b> At <span class="inline">≥ 0.90</span> the stored <span class="inline">ChatCompletionResponse</span> is returned with <span class="inline">X-Cache: HIT</span> and the similarity score. No provider is contacted. A failure anywhere in this path is logged as a warning and treated as a miss; the cache can never take the gateway down.</li>
         <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, loads every enabled key for it, and starts with the best-quota key.</li>
         <li><b>Provider call.</b> The adapter posts over HTTPX with a 30-second timeout and maps the vendor's reply onto the unified schema. Anthropic requests are translated: the first system message becomes the top-level <span class="inline">system</span> field and <span class="inline">max_tokens</span> is set to 1024.</li>
         <li><b>Bookkeeping.</b> <span class="inline">x-ratelimit-*</span> headers update the key's row, an absolute reset timestamp is computed from Groq-style durations such as <span class="inline">1m6s</span>, per-minute usage buckets increment, and the four provider metrics record the outcome.</li>
-        <li><b>Cache write.</b> The response is stored under a SHA-256 of model, temperature and messages, with its embedding, for one hour. A write failure is logged and the response is still returned.</li>
+        <li><b>Cache write.</b> The response is stored with its embedding and the model, provider and parameters it was made with, for one hour. A write failure is logged and the response is still returned.</li>
       </ol>
 
       <h3 id="storage">Storage</h3>

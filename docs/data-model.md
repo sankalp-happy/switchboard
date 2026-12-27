@@ -143,8 +143,8 @@ Semantic cache only. See [caching.md](caching.md) for the algorithm.
 
 | | |
 |---|---|
-| Key | `nexus:cache:<sha256 of model_temperature_messagesJSON>` |
-| Value | JSON: `{"embedding": [float...], "response": {...}, "original_model": "..."}` |
+| Key | `nexus:cache:<sha256 of scope + messages JSON>` |
+| Value | JSON: `{"embedding": [float...], "response": {...}, "scope": {...}}` |
 | TTL | 3600 seconds, set with `SETEX` |
 | Access | `KEYS nexus:cache:*` then `GET` per key on every lookup |
 

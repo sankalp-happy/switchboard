@@ -272,6 +272,10 @@ async def chat_completions(request: ChatCompletionRequest, response: Response):
     # anyone who can route to the port.
     logger.info(f"Received request for model: {request.model}")
 
+    # Resolve the default now, so that omitting `provider` and naming the default
+    # explicitly are the same request to the cache.
+    request.provider = request.provider or router.provider_name
+
     # 1. Check Cache
     highest_similarity = -1.0
     try:
