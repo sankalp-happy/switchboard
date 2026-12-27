@@ -198,6 +198,8 @@ async def _complete(
                 CACHE_HITS.inc()
                 log.cache = "HIT"
                 log.trace.usage = cached.usage.model_dump()
+                if request.provider:  # not an alias, so this is what the hit saved us from
+                    log.trace.provider, log.trace.provider_model = request.provider, request.model
                 return Completion(response=cached, headers={
                     "X-Cache": "HIT", "X-Semantic-Similarity": f"{similarity:.4f}",
                 })
