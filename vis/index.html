@@ -1067,17 +1067,20 @@ body::after {
       <div class="card riveted" style="max-width: 720px;">
         <div class="form-row">
           <div class="form-group">
-            <label class="form-label" for="q-model">Model</label>
-            <select class="form-select" id="q-model">
-              <option value="llama-3.1-8b-instant">llama-3.1-8b-instant</option>
-              <option value="llama3-70b-8192">llama3-70b-8192</option>
-              <option value="mixtral-8x7b-32768">mixtral-8x7b-32768</option>
+            <label class="form-label" for="q-provider">Provider</label>
+            <select class="form-select" id="q-provider">
+              <option value="">Gateway default</option>
             </select>
           </div>
           <div class="form-group">
-            <label class="form-label" for="q-system">System Prompt</label>
-            <input class="form-input" id="q-system" type="text" value="You are a helpful assistant." placeholder="System instructions…">
+            <label class="form-label" for="q-model">Model</label>
+            <input class="form-input" id="q-model" type="text" value="llama-3.1-8b-instant" placeholder="The provider's model name" spellcheck="false">
           </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="q-system">System Prompt</label>
+          <input class="form-input" id="q-system" type="text" value="You are a helpful assistant." placeholder="System instructions…">
         </div>
 
         <div class="form-group">
@@ -1520,21 +1523,23 @@ function initQuery() {
 async function sendQuery() {
   if (!state.backendOk) { toast('Gateway is offline', 'error'); return; }
 
+  const model = $('#q-model').value.trim();
+  if (!model) { toast('Model cannot be empty', 'error'); return; }
+
   const btn = $('#btn-send-query');
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span> Sending…';
 
-  const model = $('#q-model').value;
   const systemPrompt = $('#q-system').value;
   const userPrompt = $('#q-user').value;
 
   const payload = {
     model,
+    provider: $('#q-provider').value || undefined,
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    temperature: 0.7,
     stream: false,
   };
 
@@ -1621,10 +1626,13 @@ async function loadProviders() {
   if (!res.ok) return;
   const { providers } = await res.json();
 
-  const select = $('#ak-provider');
-  const selected = select.value;
-  select.replaceChildren(...providers.map(p => new Option(p.provider)));
-  if (providers.some(p => p.provider === selected)) select.value = selected;
+  const fill = (select, ...first) => {
+    const selected = select.value;
+    select.replaceChildren(...first, ...providers.map(p => new Option(p.provider)));
+    if ([...select.options].some(o => o.value === selected)) select.value = selected;
+  };
+  fill($('#ak-provider'));
+  fill($('#q-provider'), new Option('Gateway default', ''));
 
   $('#provider-list').replaceChildren(...providers.filter(p => p.base_url).map(p => {
     const row = document.createElement('div');
@@ -1956,6 +1964,8 @@ async function startApp() {
 
   // Initial health check
   await checkHealth();
+  // The health check drops a rejected token. Offline is already shown by its LEDs.
+  if (getToken()) loadProviders().catch(() => {});
 
   // Auto-refresh health every 10s. Guarded so re-entering after a token
   // change does not stack a second interval on top of the first.
