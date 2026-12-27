@@ -18,16 +18,20 @@ Two scopes, with admin as a superset of client:
       │                  otherwise             ──► 403 │
       ├───────────────────────────────────────────────┤
       │  require_client  token ∈ CLIENT ∪ ADMIN ─► pass│
+      │                  usable in client_keys ──► pass│
       │                  otherwise             ──► 403 │
       └───────────────────────────────────────────────┘
 
 The superset rule exists so the admin dashboard can hold a single credential
 and still use the test-chat panel, which calls /v1/chat/completions.
 
-Both token sets are parsed ONCE at import into frozensets — never per request.
+Both environment token sets are parsed ONCE at import into frozensets — never per request.
 Validation also runs at import rather than in the FastAPI lifespan, because
 httpx's ASGITransport does not run lifespan, which would leave the fail-closed
 behaviour untested. Import time is still startup.
+
+Tokens created through /admin/clients live in the client_keys table instead and are
+looked up per request, so revoking one works at once. They only ever have client scope.
 
 Rotation: both settings accept a comma-separated list, so a token can be added,
 callers migrated, and the old one removed without a coordinated cutover. The
@@ -42,6 +46,7 @@ from typing import Optional
 
 from fastapi import Header, HTTPException
 
+from core import client_keys
 from core.config import settings
 
 logger = logging.getLogger("switchboard.auth")
@@ -132,12 +137,13 @@ def _token_matches(provided: str, allowed: frozenset) -> bool:
     """
     matched = False
     for token in allowed:
-        if secrets.compare_digest(provided, token):
+        # As bytes: given a str with non-ASCII characters, compare_digest raises.
+        if secrets.compare_digest(provided.encode(), token.encode()):
             matched = True
     return matched
 
 
-def _authorize(authorization: Optional[str], allowed: frozenset, scope: str) -> str:
+def _require_bearer(authorization: Optional[str]) -> str:
     token = _extract_bearer(authorization)
     if token is None:
         raise HTTPException(
@@ -146,20 +152,43 @@ def _authorize(authorization: Optional[str], allowed: frozenset, scope: str) -> 
                    "Expected: Authorization: Bearer <token>",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not _token_matches(token, allowed):
-        logger.warning("Rejected a request with an invalid %s token.", scope)
-        raise HTTPException(status_code=403, detail="Invalid credentials")
     return token
 
 
+def _reject(scope: str) -> HTTPException:
+    logger.warning("Rejected a request with an invalid %s token.", scope)
+    return HTTPException(status_code=403, detail="Invalid credentials")
+
+
 async def require_admin(authorization: Optional[str] = Header(None)) -> None:
-    """Guard for /admin/* and the OpenAPI docs routes."""
-    _authorize(authorization, ADMIN_TOKENS, "admin")
+    """Guard for /admin/* and the OpenAPI docs routes. Only ever looks at ADMIN_TOKENS."""
+    if not _token_matches(_require_bearer(authorization), ADMIN_TOKENS):
+        raise _reject("admin")
 
 
 async def require_client(authorization: Optional[str] = Header(None)) -> Caller:
     """Guard for /v1/*. Admin tokens are accepted here too (superset)."""
-    token = _authorize(authorization, CLIENT_TOKENS | ADMIN_TOKENS, "client")
-    digest = hashlib.sha256(token.encode()).hexdigest()[:12]
-    kind = "admin" if _token_matches(token, ADMIN_TOKENS) else "env"
-    return Caller(id=f"{kind}:{digest}", name=f"{kind}-{digest[:4]}")
+    token = _require_bearer(authorization)
+    # Checked first, so these keep working if the database does not.
+    if _token_matches(token, CLIENT_TOKENS | ADMIN_TOKENS):
+        digest = hashlib.sha256(token.encode()).hexdigest()[:12]
+        kind = "admin" if _token_matches(token, ADMIN_TOKENS) else "env"
+        return Caller(id=f"{kind}:{digest}", name=f"{kind}-{digest[:4]}")
+
+    try:
+        key = await client_keys.find_usable(token)
+    except Exception as e:
+        logger.error("Could not look up a client token: %r", e)
+        raise HTTPException(status_code=503, detail="Could not verify credentials") from e
+    if key is None:
+        raise _reject("client")
+    return Caller(
+        id=f"key:{key['id']}",
+        name=key["name"],
+        client_key_id=key["id"],
+        rpm_limit=key["rpm_limit"],
+        tpm_limit=key["tpm_limit"],
+        budget_usd=key["budget_usd"],
+        budget_period=key["budget_period"],
+        allowed_models=tuple(key["allowed_models"]),
+    )
