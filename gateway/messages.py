@@ -349,6 +349,11 @@ def _text(content: Any) -> str:
     return content or ""
 
 
+def _answer_text(message: dict) -> str:
+    """The text of an answer or a delta. OpenAI puts a refusal in a field of its own."""
+    return _text(message.get("content")) or message.get("refusal") or ""
+
+
 def _stop_reason(finish_reason: Optional[str], has_tools: bool) -> str:
     if finish_reason == "length":
         return "max_tokens"
@@ -390,7 +395,7 @@ def _response_body(response) -> dict:
     if choice is None:
         raise GatewayError(502, "The provider returned no answer.", "upstream_error")
     content: List[dict] = []
-    if text := _text(choice.message.content):
+    if text := _answer_text(choice.message.model_dump()):
         content.append({"type": "text", "text": text})
     for call in choice.message.tool_calls or []:
         function = call.get("function") or {}
@@ -514,7 +519,7 @@ async def _events(chunks: ChunkStream, model: str, request_id: str) -> AsyncIter
             usage = chunk.get("usage") or usage
             for choice in chunk.get("choices") or []:
                 delta = choice.get("delta") or {}
-                if text := _text(delta.get("content")):
+                if text := _answer_text(delta):
                     if out := blocks.text(text):
                         yield out
                 for call in delta.get("tool_calls") or []:

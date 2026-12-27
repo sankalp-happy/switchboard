@@ -58,7 +58,8 @@ class OpenAIRoute(APIRoute):
                 return await handler(request)
             except GatewayError as e:
                 error = e
-                if param := error.error.get("param"):
+                # Providers send other things than names too.
+                if isinstance(param := error.error.get("param"), str):
                     error.error["param"] = self.param_names.get(param, param)
             except HTTPException as e:
                 kind = "server_error" if e.status_code >= 500 else "invalid_request_error"

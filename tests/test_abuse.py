@@ -213,3 +213,51 @@ async def test_an_answer_that_cannot_be_translated_is_logged_as_failed(admin, mo
     db = await get_db()
     [row] = await (await db.execute("SELECT * FROM request_log")).fetchall()
     assert (row["status"], row["http_status"]) == ("error", 502)
+
+
+@pytest.mark.asyncio
+async def test_odd_usage_neither_locks_a_client_out_nor_loses_the_row(admin, mock_upstream):  # noqa: F811
+    usage = {"prompt_tokens": 1, "completion_tokens": 2.5}
+    mock_upstream(lambda _: httpx.Response(
+        200, text=_chunk("hi", "stop") + f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n"))
+    client = await _create(admin, tpm_limit=1500)
+    for _ in range(3):
+        assert (await _chat(client, stream=True)).status_code == 200
+    assert not limits._held
+    db = await get_db()
+    rows = await (await db.execute("SELECT completion_tokens FROM request_log")).fetchall()
+    assert [row[0] for row in rows] == [2, 2, 2]
+
+
+@pytest.mark.asyncio
+async def test_the_prompt_counts_even_if_no_text_was_read(clock):  # noqa: F811
+    caller = Caller(id="key:9", name="x", tpm_limit=5000)
+    request = _request().model_copy(update={"messages": [
+        limits.ChatCompletionRequest(**CHAT).messages[0].model_copy(update={"content": "a" * 400})]})
+    log = RequestLog(request, caller, "/", None)
+    log.held = await limits.check(caller, request)
+    log.ttft_ms = 5.0  # a first chunk arrived, with nothing in it
+    await log.write()
+    assert limits._tokens["key:9"].total == 100 and not limits._held
+
+
+@pytest.mark.asyncio
+async def test_a_providers_odd_error_param_is_passed_on(client_scope_client, mock_upstream):
+    await key_manager.add_key("groq", "k")
+    mock_upstream(lambda _: httpx.Response(
+        400, json={"error": {"message": "bad", "param": ["messages", 0]}}))
+    response = await client_scope_client.post("/v1/chat/completions", json=CHAT)
+    assert (response.status_code, response.json()["error"]["param"]) == (400, ["messages", 0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_refusal_reaches_anthropic_clients_as_text(client_scope_client, mock_upstream, stream):
+    await key_manager.add_key("groq", "k")
+    part = {"content": None, "refusal": "I can't help."}
+    choice = {"index": 0, "delta" if stream else "message": part, "finish_reason": "stop"}
+    body = json.dumps({"choices": [choice]})
+    mock_upstream(lambda _: httpx.Response(200, text=f"data: {body}\n\n" if stream else body))
+    response = await client_scope_client.post("/v1/messages", json={
+        "model": "groq/m", "max_tokens": 9, "stream": stream, "messages": CHAT["messages"]})
+    assert response.status_code == 200 and "I can't help." in response.text

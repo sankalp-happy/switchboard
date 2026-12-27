@@ -128,6 +128,7 @@ ADDED_COLUMNS = [
     ("model_prices", "cache_write_per_mtok", "REAL"),
     ("request_log", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("request_log", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("request_log", "usage_estimated", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 # ---------------------------------------------------------------------------

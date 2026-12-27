@@ -80,12 +80,22 @@ class RequestLog:
         if self._written:
             return
         self._written = True
+        try:
+            await self._write()
+        finally:
+            # Last, so that at no moment is the request in neither sum. And whatever happens, or
+            # the caller would be refused until the gateway restarts.
+            limits.release(self.caller, self.held)
+
+    async def _write(self) -> None:
         usage = self.trace.usage
-        prompt = usage.get("prompt_tokens") or 0
-        completion = usage.get("completion_tokens") or 0
+        # int(): a stream's usage is whatever the provider sent.
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
         estimated = False
         cut_off = self.status != "success"
-        if self.received_bytes and self.cache != "HIT" and (cut_off or not (prompt and completion)):
+        started = self.ttft_ms is not None  # a stream, with at least one chunk
+        if started and self.cache != "HIT" and (cut_off or not (prompt and completion)):
             # The final usage comes last in a stream. Without this, hanging up before it would
             # be a way to read answers that no budget or limit ever counts.
             estimated = True
@@ -115,8 +125,8 @@ class RequestLog:
                 stream=self.stream,
                 cache=self.cache,
                 prompt_tokens=prompt,
-                cached_tokens=details.get("cached_tokens") or 0,
-                cache_write_tokens=details.get("cache_write_tokens") or 0,
+                cached_tokens=int(details.get("cached_tokens") or 0),
+                cache_write_tokens=int(details.get("cache_write_tokens") or 0),
                 completion_tokens=completion,
                 usage_estimated=estimated,
                 latency_ms=self.elapsed_ms(),
@@ -124,8 +134,6 @@ class RequestLog:
                 attempts=self.trace.attempts,
                 error=self.error,
             ))
-        # Last, so that at no moment is the request in neither sum.
-        limits.release(self.caller, self.held)
 
 
 class ChunkStream:
