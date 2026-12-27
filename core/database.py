@@ -138,6 +138,9 @@ async def get_db() -> aiosqlite.Connection:
         db = await aiosqlite.connect(DB_PATH)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA journal_mode=WAL")
+        # Safe with WAL: a power cut can lose the last moments, never corrupt the file. The
+        # default syncs to disk on every commit, several times per request.
+        await db.execute("PRAGMA synchronous=NORMAL")
         await db.execute("PRAGMA busy_timeout=5000")  # wait up to 5s instead of failing
         await db.execute("PRAGMA foreign_keys=ON")
         _db_conn = db

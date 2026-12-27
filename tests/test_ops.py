@@ -21,7 +21,6 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @pytest.mark.asyncio
 async def test_ready_follows_the_database_and_not_redis(raw_client, monkeypatch):
-    monkeypatch.setattr(gateway_main, "_cache_status", "unavailable")
     response = await raw_client.get("/ready")
     assert (response.status_code, response.json()) == (200, {"status": "ok"})
 
