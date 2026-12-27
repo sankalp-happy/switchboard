@@ -60,10 +60,11 @@
     <div>
       <h1 class="display">Patch every LLM call through <em>one board</em>.</h1>
       <p class="lede">
-        SwitchBoard sits between your application and Groq, Google and Anthropic. It answers
+        SwitchBoard sits between your application and Groq, Google, Anthropic or any
+        OpenAI-compatible provider. It answers
         repeat questions from a semantic cache instead of the provider, rotates across your API
         keys the moment one hits a rate limit, and reports every hop to Prometheus. The endpoint
-        is OpenAI-compatible. Change the base URL, keep your client.
+        is OpenAI-compatible. Change the base URL and key, keep your client.
       </p>
 
       <div class="hero__cta">
@@ -232,7 +233,7 @@
     <div class="sec-head">
       <h2 class="sec-title">A small, legible gateway, not a platform.</h2>
       <p class="lede">
-        Roughly two thousand lines of Python you can read in an afternoon. Every part of it is
+        Roughly 2,500 lines of Python you can read in an afternoon. Every part of it is
         listed here, and every claim on this page maps to a file in the repository.
       </p>
     </div>
@@ -245,7 +246,7 @@
         <div class="item__body">
           <p>
             <span class="inline">POST /v1/chat/completions</span> accepts and returns the shapes your
-            client already speaks. Point the SDK at SwitchBoard and delete nothing else.
+            client already speaks. Point the SDK at SwitchBoard and use a client token as its API key.
           </p>
           <div class="code code--flush">
             <div class="code__bar"><span class="code__lang">python</span><button class="code__copy" type="button">Copy</button></div>
@@ -253,7 +254,7 @@
 
 client = <span class="t-fn">OpenAI</span>(
     base_url=<span class="t-str">"http://localhost:8000/v1"</span>,
-    api_key=<span class="t-str">"not-needed"</span>,   <span class="t-com"># SwitchBoard holds the real keys</span>
+    api_key=<span class="t-str">"your-client-token"</span>,   <span class="t-com"># SwitchBoard holds the provider keys</span>
 )</code></pre>
           </div>
         </div>
@@ -307,11 +308,12 @@ client = <span class="t-fn">OpenAI</span>(
           <p>
             Set <span class="inline">"provider"</span> in the request body to pin a single call to
             <span class="inline">groq</span>, <span class="inline">google</span> or
-            <span class="inline">anthropic</span>. Omit it and
+            <span class="inline">anthropic</span>, or to an
+            OpenAI-compatible provider you added by name and base URL. Omit it and
             <span class="inline">SWITCHBOARD_PROVIDER</span> decides.
           </p>
         </div>
-        <div class="item__meta"><b>providers/</b>3 adapters</div>
+        <div class="item__meta"><b>providers/</b>3 built in</div>
       </article>
 
       <article class="item">
@@ -321,10 +323,11 @@ client = <span class="t-fn">OpenAI</span>(
           <p>
             There is no SwitchBoard service to sign up for. The whole stack runs from one Compose
             file on hardware you control: gateway, Redis, Prometheus, Grafana, admin UI.
-            Prompts leave your host only when they reach the provider you chose.
+            Prompts go only to the provider you chose and, if you turn on the semantic cache, to
+            Google for embedding.
           </p>
         </div>
-        <div class="item__meta"><b>docker-compose.yml</b>6 services</div>
+        <div class="item__meta"><b>docker-compose.yml</b>5 services</div>
       </article>
 
       <article class="item">
@@ -548,8 +551,8 @@ client = <span class="t-fn">OpenAI</span>(
     </div>
 
     <ol class="steps">
-      <li><b>Request arrives</b> FastAPI validates the body against <span class="inline">ChatCompletionRequest</span>: model, messages, temperature, optional provider.</li>
-      <li><b>Cache lookup</b> Messages are joined and embedded, then compared against every stored embedding in Redis by cosine similarity.</li>
+      <li><b>Request arrives</b> FastAPI checks the bearer token and validates the body against <span class="inline">ChatCompletionRequest</span>.</li>
+      <li><b>Cache lookup</b> Messages are joined and embedded, then compared by cosine similarity against stored embeddings for the same model, provider and parameters.</li>
       <li><b>Hit or miss</b> At <span class="inline">≥ 0.90</span> the stored response returns immediately with <span class="inline">X-Cache: HIT</span>. Otherwise the router takes over.</li>
       <li><b>Key selection</b> The key manager returns the enabled key with the most remaining quota, decrypting it from SQLite only at the moment of use.</li>
       <li><b>Provider call</b> The adapter sends the request over HTTPX, normalises the reply, and hands back the <span class="inline">x-ratelimit-*</span> headers.</li>
@@ -611,14 +614,14 @@ client = <span class="t-fn">OpenAI</span>(
     <div class="srail">
       <span class="srail__n">Install</span>
       <i class="srail__r" aria-hidden="true"></i>
-      <span class="srail__d">6 services</span>
+      <span class="srail__d">5 services</span>
     </div>
     <div class="sec-head">
       <h2 class="sec-title">Clone, run one script, done.</h2>
       <p class="lede">
-        <span class="inline">setup.sh</span> checks your Docker install, generates the Fernet
-        encryption key, prompts for whichever provider keys you want to seed, writes
-        <span class="inline">.env</span>, brings the stack up, and waits until every service
+        <span class="inline">setup.sh</span> checks your Docker install, generates the
+        encryption key, access tokens and passwords, prompts for optional provider keys, writes
+        <span class="inline">.env</span>, brings the stack up, and waits until the gateway
         reports healthy. Re-running it is safe; existing values are reused, never overwritten.
       </p>
     </div>
@@ -650,7 +653,7 @@ client = <span class="t-fn">OpenAI</span>(
           <div><i class="led led--on"></i><span class="n">Gateway API</span><span class="p">:8000</span></div>
           <div><i class="led led--on"></i><span class="n">Swagger docs</span><span class="p">:8000/docs</span></div>
           <div><i class="led led--on"></i><span class="n">Control panel</span><span class="p">:3000</span></div>
-          <div><i class="led led--warn"></i><span class="n">Redis</span><span class="p">:6379</span></div>
+          <div><i class="led led--warn"></i><span class="n">Redis</span><span class="p">internal</span></div>
           <div><i class="led led--warn"></i><span class="n">Prometheus</span><span class="p">:9090</span></div>
           <div><i class="led led--warn"></i><span class="n">Grafana</span><span class="p">:3001</span></div>
         </div>
@@ -709,7 +712,7 @@ client = <span class="t-fn">OpenAI</span>(
 
     <div class="foot__bottom">
       <span>© <span data-year>2026</span> SwitchBoard · v0.2.0</span>
-      <span>No <code>LICENSE</code> file is published. The README states the project is provided as-is for educational and internal use.</span>
+      <span><a href="https://github.com/sankalp-happy/switchboard/blob/main/LICENSE">MIT License</a></span>
     </div>
   </div>
 </footer>

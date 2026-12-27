@@ -1,7 +1,7 @@
 """
 Router — simple key-availability-based routing.
 No cost routing, no strategy matrix. Just:
-  1. Pick the Groq key with most remaining quota
+  1. Pick the provider's key with most remaining quota
   2. Call the provider
   3. Update rate limits from response headers
   4. On 429 / exhaustion -> switch to next key and retry

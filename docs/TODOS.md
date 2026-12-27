@@ -4,9 +4,7 @@ Known gaps, each with enough context to pick one up cold. These are **tracked**,
 undiscovered — the [root README](../README.md) links here from its Limitations section, and
 so does [SECURITY.md](../SECURITY.md).
 
-Every item below states what it is, why it matters, and where in the code it lives. Code
-citations are `file:line` against the current tree; the symbol name beside them is the
-durable part.
+Every item below states what it is, why it matters, and where in the code it lives.
 
 ## Summary
 
@@ -62,7 +60,7 @@ serving more than one caller.
 **What:** Rate-limit completion requests per client token.
 
 **Why:** Authentication answers "may you call this?" but not "how much?" A leaked or
-misbehaving client token can still exhaust the entire Groq and Google quota at full speed.
+misbehaving client token can still exhaust every provider's quota at full speed.
 The auth PR is what makes this possible at all — before it there was no caller identity to
 limit against.
 
@@ -70,18 +68,18 @@ limit against.
 rather than callers: `core/key_manager.py` parses provider rate-limit headers into
 `rate_limit_remaining_tokens` / `rate_limit_remaining_requests`, and `core/database.py`
 maintains usage buckets queryable via `get_usage_stats(minutes=...)` with a background
-cleanup task at `gateway/main.py:114-125`. Redis is already a dependency and is the natural
+cleanup task, `_usage_bucket_cleanup` in `gateway/main.py`. Redis is already a dependency and is the natural
 counter store.
 
 Open policy question: one global limit, or per-token limits configured alongside the token
 itself — the latter argues for eventually moving tokens into the DB (see the virtual-keys
 idea rejected during the auth review). Note that tokens are currently parsed once at import
-into frozensets (`gateway/auth.py:61-62`), so per-token configuration would also mean giving
+into frozensets (`gateway/auth.py`), so per-token configuration would also mean giving
 up "restart to change a token".
 
 **Effort:** M
 **Priority:** P2
-**Depends on:** Gateway auth PR (caller identity)
+**Depends on:** None (the auth work it needed has landed)
 
 ## Performance
 
@@ -169,15 +167,12 @@ accepts every form we know of. Write these as `integration` tests so they stay o
 public repo flags it, and it is the standard hardening step this project has not taken.
 
 **Context:** Deliberately deferred during the open-source release review on 2026-08-22, for
-a concrete reason worth recording: `Dockerfile:8` does `mkdir -p /app/data` and
+a concrete reason worth recording: the `Dockerfile` does `mkdir -p /app/data` and
 `docker-compose.yml` mounts the named volume `switchboard-data` there. Adding a `USER`
 without giving that user ownership of the volume breaks `docker compose up` for anyone with
 an existing volume, because named-volume contents keep the ownership they were created with.
 The change is a `RUN adduser` plus `chown` plus `USER`, but it needs testing against both a
 fresh volume and a pre-existing one before it can land.
-
-Note that `.github/dependabot.yml` does not track the base-image digest pin added in 0.2.0,
-so that pin needs a manual bump periodically regardless.
 
 **Effort:** S
 **Priority:** P3

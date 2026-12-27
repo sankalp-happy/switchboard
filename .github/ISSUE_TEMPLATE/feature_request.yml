@@ -49,7 +49,7 @@ body:
         - Key rotation and failover
         - Admin API or dashboard
         - Observability (Prometheus / Grafana)
-        - Providers (Groq / Google / Anthropic)
+        - Providers (built-in or custom)
         - Setup, Docker, or deployment
         - Documentation
         - Something else

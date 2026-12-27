@@ -255,8 +255,8 @@ app.include_router(completions_router)
 @app.get("/health")
 async def health_check():
     """
-    Intentionally the ONLY unauthenticated route. Docker healthchecks and
-    orchestration depend on it.
+    Intentionally unauthenticated: healthchecks and orchestration depend on it.
+    The only other open route is the empty /docs shell.
 
     Always returns HTTP 200 so a degraded cache does not fail the healthcheck.
     The `cache` field is how a human or a monitor sees that Redis is down —

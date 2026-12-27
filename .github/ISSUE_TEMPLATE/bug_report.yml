@@ -67,6 +67,7 @@ body:
         - Groq
         - Google
         - Anthropic
+        - One I added myself
         - Not provider-specific
     validations:
       required: true
