@@ -427,7 +427,7 @@ pip install -r requirements-dev.txt
             <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> returns server-sent events. See <a href="#limits">Limitations</a> for what happens when a stream breaks.</td></tr>
             <tr><td><code>tools</code>, <code>tool_choice</code></td><td>array, string or object</td><td>none</td><td>Tool calls come back in <code>message.tool_calls</code>. Requests that use tools bypass the cache.</td></tr>
             <tr><td><code>temperature</code></td><td>float</td><td>provider's own</td><td>Current Claude models reject values below 1.</td></tr>
-            <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value.</td></tr>
+            <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value. Sent to <code>api.openai.com</code> as <code>max_completion_tokens</code>, the only name OpenAI's reasoning models accept.</td></tr>
             <tr><td><code>provider</code></td><td>string</td><td>none</td><td><code>groq</code>, <code>google</code>, <code>anthropic</code>, or a provider you added.</td></tr>
             <tr><td>anything else</td><td></td><td></td><td>Forwarded as is. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
           </tbody>

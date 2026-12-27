@@ -39,9 +39,15 @@ Provider keys tab, and offers presets for common services.
 
 Groq, Google and custom providers share `OpenAICompatProvider` in `providers/openai_compat.py`.
 
-**Request.** The provider receives exactly the fields the caller sent, except `provider`, which is
-SwitchBoard's own. Parameters are not checked: if the provider refuses one, the caller gets the
-provider's error message.
+**Request.** The provider receives the fields the caller sent, with three differences:
+
+- `provider` is SwitchBoard's own and is left out.
+- Streams always ask for usage (`stream_options.include_usage`), because limits and costs need it.
+- A provider at `https://api.openai.com/` gets `max_tokens` as `max_completion_tokens`, because
+  OpenAI's reasoning models refuse the old name.
+
+Parameters are not checked: if the provider refuses one, the caller gets the provider's error
+message.
 
 **Response.** It is passed back with all its fields. Only what is missing is filled in, such as
 `id`, `created` and `usage`.
@@ -131,7 +137,7 @@ that follows. A `user_id` over 64 characters is replaced by its hash.
 If an alias has an Anthropic target as well, a request that cannot be translated skips the other
 targets and goes to Anthropic.
 
-In the answer, `stop_sequence` is always null, because OpenAI's format does not say which one was
+A refusal from an OpenAI model arrives as normal text. In the answer, `stop_sequence` is always null, because OpenAI's format does not say which one was
 hit. `count_tokens` is an estimate of about 4 characters per token.
 
 ## Responses API
