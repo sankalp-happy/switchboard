@@ -22,7 +22,7 @@ import httpx
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from cache.redis_client import RedisCache
+from cache.redis_client import CacheHit, CacheSlot, CacheUnavailable, RedisCache
 from core import request_log
 from core.metrics import CACHE_HITS, CACHE_MISSES
 from core.schemas import (
@@ -59,7 +59,7 @@ class RequestLog:
         self.model = request.model  # before aliases are resolved
         self.stream = bool(request.stream)
         self.trace = RouteTrace()
-        self.cache = "MISS"
+        self.cache = "BYPASS"  # until the cache has been asked
         self.status = "cancelled"  # what is left if the client goes away
         self.http_status = 200
         self.error: str | None = None
@@ -113,16 +113,20 @@ class ChunkStream:
     """
     The chunks of a streamed answer. Iterating raises if the provider fails part-way.
     `aclose()` must be called however the response ends: it closes the upstream request
-    and writes the request log.
+    and writes the request log. If every chunk was delivered, it then passes the whole
+    answer to `store`.
     """
 
-    def __init__(self, first: dict, chunks, log: RequestLog):
-        self._first, self._chunks, self._log = first, chunks, log
+    def __init__(self, first: dict, chunks, log: RequestLog, store=None):
+        self._first, self._chunks, self._log, self._store = first, chunks, log, store
+        self._answer = _StreamedAnswer()
 
     async def __aiter__(self) -> AsyncIterator[dict]:
         try:
+            self._answer.add(self._first)
             yield self._first
             async for chunk in self._chunks:
+                self._answer.add(chunk)
                 yield chunk
             self._log.status = "success"
         except Exception as e:
@@ -134,6 +138,95 @@ class ChunkStream:
             await self._chunks.aclose()
         finally:
             await self._log.write()
+        store, self._store = self._store, None
+        if store and self._log.status == "success" and self._answer.complete:
+            # Clients hang up once they have read [DONE]; see RequestLog.write.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await store(self._answer.response(self._log.trace.usage))
+                except Exception as e:  # say, usage in a shape only the client understands
+                    logger.warning("Could not cache a streamed answer: %s", type(e).__name__)
+
+
+class _StreamedAnswer:
+    """
+    Joins a stream into the response it would have been. `complete` stays False if that
+    would lose anything: only one choice of plain text can be put together again.
+    """
+    # Besides the text, these are all a chunk may hold. The last two mean nothing once the
+    # stream is over.
+    CHUNK_FIELDS = {"id", "object", "created", "model", "choices", "usage",
+                    "system_fingerprint", "service_tier", "x_groq", "obfuscation"}
+
+    def __init__(self):
+        self._first: dict = {}
+        self._text: list[str] = []
+        self._finish_reason = None
+        self._faithful = True
+
+    @property
+    def complete(self) -> bool:
+        return self._faithful and self._finish_reason == "stop"
+
+    def add(self, chunk: dict) -> None:
+        if not self._faithful:
+            return
+        self._first = self._first or chunk
+        choices = chunk.get("choices") or []
+        self._faithful = len(choices) < 2 and self._only(chunk, self.CHUNK_FIELDS)
+        for choice in choices:
+            delta = choice.get("delta") or {}
+            text = delta.get("content")
+            self._faithful = (
+                self._faithful
+                and not choice.get("index")
+                and self._only(choice, {"index", "delta", "finish_reason"})
+                and self._only(delta, {"role", "content"})
+                and isinstance(text, str | None)
+            )
+            self._text.append(text or "")
+            self._finish_reason = choice.get("finish_reason") or self._finish_reason
+
+    @staticmethod
+    def _only(data: dict, fields: set) -> bool:
+        return not any(value for key, value in data.items() if key not in fields)
+
+    def response(self, usage: dict) -> ChatCompletionResponse:
+        first = self._first
+        extra = {k: first[k] for k in ("system_fingerprint", "service_tier") if first.get(k)}
+        return ChatCompletionResponse(
+            id=first.get("id") or f"chatcmpl-{uuid.uuid4().hex}",
+            created=first.get("created") or int(time.time()),
+            model=first.get("model") or "",
+            choices=[{
+                "index": 0,
+                "message": {"role": "assistant", "content": "".join(self._text)},
+                "finish_reason": self._finish_reason,
+            }],
+            usage=usage,
+            **extra,
+        )
+
+
+async def _replay(response: ChatCompletionResponse, include_usage: bool) -> AsyncIterator[dict]:
+    """A cached answer as the chunks of a stream."""
+    data = response.model_dump(mode="json", exclude_unset=True)
+    choices, usage = data.pop("choices"), data.pop("usage")
+    base = {**data, "object": "chat.completion.chunk"}
+
+    def chunk(choice: dict, delta: dict, finish_reason=None, **extra) -> dict:
+        return {**base, "choices": [{"index": choice["index"], "delta": delta,
+                                     "finish_reason": finish_reason, **extra}]}
+
+    for choice in choices:
+        message = dict(choice.pop("message"))
+        finish_reason = choice.pop("finish_reason")
+        yield chunk(choice, {"role": message.pop("role"), "content": ""})
+        # What is left of the choice, such as logprobs, belongs to its text.
+        yield chunk(choice, message, **{k: v for k, v in choice.items() if k != "index"})
+        yield chunk(choice, {}, finish_reason)
+    if include_usage and usage:
+        yield {**base, "choices": [], "usage": usage}
 
 
 @dataclass
@@ -189,45 +282,70 @@ async def _complete(
     await router.prepare(request)
     await limits.check(caller, request)
 
-    # Streams bypass the cache.
-    similarity = -1.0
-    if not request.stream:
+    # Taken now because routing may rewrite the request. None: it cannot be cached.
+    slot = cache.slot(request, caller.id)
+    cache_control = ",".join(http_request.headers.getlist("cache-control")).lower()
+    directives = {d.strip() for d in cache_control.split(",")}
+    if "no-store" in directives:
+        slot = None
+    hit = None
+    if slot and "no-cache" not in directives:
         try:
-            cached, similarity = await cache.get_cached_response(request)
-            if cached:
-                CACHE_HITS.inc()
-                log.cache = "HIT"
-                log.trace.usage = cached.usage.model_dump()
-                return Completion(response=cached, headers={
-                    "X-Cache": "HIT", "X-Semantic-Similarity": f"{similarity:.4f}",
-                })
+            hit = await cache.get_cached_response(slot)
+            log.cache = "HIT" if hit else "MISS"
+            (CACHE_HITS if hit else CACHE_MISSES).inc()
+        except CacheUnavailable:
+            pass
         except Exception as e:
             logger.warning("Failed to fetch from cache: %s", e)
-    CACHE_MISSES.inc()
+    if hit:
+        return await _from_cache(hit, request, slot, log)
+
+    async def store(response: ChatCompletionResponse) -> None:
+        if not slot:
+            return
+        try:
+            await cache.set_cached_response(
+                slot, response, log.trace.provider, log.trace.provider_model
+            )
+        except CacheUnavailable:
+            pass
+        except Exception as e:
+            logger.warning("Failed to write to cache: %s", e)
+
+    headers = {"X-Cache": log.cache}
+    if slot and slot.similarity is not None:
+        headers["X-Semantic-Similarity"] = f"{slot.similarity:.4f}"
 
     if request.stream:
         chunks = router.stream_request(request, log.trace)
         first = await _first_chunk(chunks, http_request)
         log.ttft_ms = log.elapsed_ms()
-        return Completion(
-            stream=ChunkStream(first, chunks, log),
-            headers={"X-Cache": "MISS", "X-Provider": log.trace.provider or ""},
-        )
+        headers["X-Provider"] = log.trace.provider or ""
+        return Completion(stream=ChunkStream(first, chunks, log, store), headers=headers)
 
     result = await router.route_request(request, log.trace)
-    try:
-        await cache.set_cached_response(request, result.response)
-    except Exception as e:
-        logger.warning("Failed to write to cache: %s", e)
-
-    headers = {
-        "X-Cache": "MISS",
-        "X-Provider": result.provider,
-        "X-Latency-Ms": f"{result.latency_ms:.1f}",
-    }
-    if similarity > -1.0:
-        headers["X-Semantic-Similarity"] = f"{similarity:.4f}"
+    await store(result.response)
+    headers["X-Provider"] = result.provider
+    headers["X-Latency-Ms"] = f"{result.latency_ms:.1f}"
     return Completion(response=result.response, headers=headers)
+
+
+async def _from_cache(
+    hit: CacheHit, request: ChatCompletionRequest, slot: CacheSlot, log: RequestLog
+) -> Completion:
+    # Who answered first, so that what the hit saved can be priced.
+    log.trace.provider, log.trace.provider_model = hit.provider, hit.provider_model
+    log.trace.usage = hit.response.usage.model_dump()
+    headers = {"X-Cache": "HIT", "X-Cache-Type": hit.type}
+    if hit.type == "semantic":
+        headers["X-Semantic-Similarity"] = f"{slot.similarity:.4f}"
+    if not request.stream:
+        return Completion(response=hit.response, headers=headers)
+    chunks = _replay(hit.response, bool((request.stream_options or {}).get("include_usage")))
+    first = await anext(chunks)
+    log.ttft_ms = log.elapsed_ms()
+    return Completion(stream=ChunkStream(first, chunks, log), headers=headers)
 
 
 async def _first_chunk(chunks, http_request: Request) -> dict:
