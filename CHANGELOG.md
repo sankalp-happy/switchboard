@@ -29,6 +29,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **The dashboard's Test Query tab can use any provider and model.** It offered three fixed
+  Groq models, and always sent `temperature: 0.7`, which current Claude models reject.
 - **`POST /admin/keys` returns 400 for a provider that does not exist.** It used to store the
   key, and every request to that provider then failed. The dashboard offered two such
   providers, OpenAI and Local; its list now comes from the gateway.
