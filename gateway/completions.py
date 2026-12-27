@@ -175,7 +175,7 @@ def _as_gateway_error(e: Exception) -> GatewayError:
     if isinstance(e, UnsupportedParameterError):
         return GatewayError(400, str(e), "unsupported_parameter", param=e.param)
     if isinstance(e, httpx.HTTPStatusError):
-        # The router only lets a 4xx through that every key would get.
+        # Only a 4xx gets here, and only if no other key or target could answer.
         return GatewayError.from_upstream(e.response)
     logger.error("Provider request failed: %s", e)
     return GatewayError(502, f"Bad Gateway: {e}", "upstream_error")

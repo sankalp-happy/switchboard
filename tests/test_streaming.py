@@ -201,6 +201,31 @@ async def test_stream_bypasses_the_cache(client_scope_client, serve, monkeypatch
     store.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["ends", "stays_open", "breaks"])
+async def test_what_follows_done_does_not_matter(client_scope_client, serve, ending):
+    """The body is read to its end so the connection can be reused, but not at any price."""
+    class AfterDone(Upstream):
+        read_to_end = False
+
+        async def __aiter__(self):
+            async for raw in super().__aiter__():
+                yield raw
+            if ending == "stays_open":
+                await asyncio.Event().wait()
+            if ending == "breaks":
+                raise httpx.ReadError("reset")
+            self.read_to_end = True
+
+    await key_manager.add_key("groq", "k")
+    upstream = AfterDone(HELLO, STOP)
+    serve(upstream)
+    _, events = await asyncio.wait_for(_post(client_scope_client), timeout=5)
+    assert events == [HELLO, STOP, "[DONE]"]
+    assert upstream.closed
+    assert upstream.read_to_end == (ending == "ends")
+
+
 # --- failures before the first chunk ------------------------------------------
 
 @pytest.mark.asyncio

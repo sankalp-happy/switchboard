@@ -31,5 +31,7 @@ class GatewayError(Exception):
         if not isinstance(error, dict):
             error = {"message": response.text[:500] or f"Provider returned {response.status_code}"}
         result = cls(response.status_code, str(error.get("message") or ""), "upstream_error")
+        if retry_after := response.headers.get("retry-after"):
+            result.headers["Retry-After"] = retry_after
         result.error |= error
         return result

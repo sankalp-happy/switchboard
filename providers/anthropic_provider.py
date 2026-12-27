@@ -6,13 +6,12 @@ the OpenAI shape.
 
 import json
 import time
-import httpx
 from contextlib import aclosing
-from typing import Any, AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, List
 
+from core import http
 from providers.base import (
     LLMProvider,
-    TIMEOUT,
     UnsupportedParameterError,
     rate_limit_headers,
 )
@@ -169,12 +168,11 @@ class AnthropicProvider(LLMProvider):
 
     async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
         payload = self._build_payload(request)
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            start = time.time()
-            response = await client.post(self.base_url, headers=self.headers, json=payload)
-            response.raise_for_status()
-            latency_ms = (time.time() - start) * 1000
-            data = response.json()
+        start = time.time()
+        response = await http.client().post(self.base_url, headers=self.headers, json=payload)
+        response.raise_for_status()
+        latency_ms = (time.time() - start) * 1000
+        data = response.json()
 
         # Thinking blocks have no OpenAI equivalent and are left out.
         blocks = data.get("content") or []
@@ -360,14 +358,3 @@ class AnthropicProvider(LLMProvider):
             elif blocks:
                 messages.append({"role": role, "content": blocks})
         return system, messages
-
-    async def health_check(self) -> bool:
-        if not self.api_key:
-            return False
-        return True
-
-    async def get_cost_per_token(self) -> Dict[str, float]:
-        return {
-            "input": 0.0,
-            "output": 0.0,
-        }

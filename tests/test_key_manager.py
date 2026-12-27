@@ -4,9 +4,12 @@ Uses an in-memory SQLite database (overrides SQLITE_DB_PATH).
 """
 
 import os
+import httpx
 import pytest
 import pytest_asyncio
 import tempfile
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 
 # Override DB path BEFORE importing anything that reads settings
 _tmpdir = tempfile.mkdtemp()
@@ -19,14 +22,16 @@ from cryptography.fernet import Fernet
 _test_fernet_key = Fernet.generate_key().decode()
 os.environ["ENCRYPTION_KEY"] = _test_fernet_key
 
-from core.database import init_db
+from core.database import get_db, init_db
 from core.key_manager import (
     KeyManager,
     encrypt_key,
     decrypt_key,
     mask_key,
+    parse_duration_to_seconds,
     parse_rate_limit_headers,
 )
+from providers.base import rate_limit_headers
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -131,40 +136,114 @@ async def test_toggle_key(km):
 
 # ---- Key selection ----
 
-@pytest.mark.asyncio
-async def test_get_available_key_basic(km):
-    await km.add_key("groq", "gsk_avail_key_1", "avail1")
-    api_key, key_id = await km.get_available_key("groq")
-    assert api_key == "gsk_avail_key_1"
-    assert isinstance(key_id, int)
-
-
-@pytest.mark.asyncio
-async def test_get_available_key_no_keys(km):
-    with pytest.raises(RuntimeError, match="No enabled API keys"):
-        await km.get_available_key("nonexistent")
-
-
-@pytest.mark.asyncio
-async def test_get_available_key_picks_highest_remaining(km):
-    id1 = await km.add_key("groq", "gsk_low", "low")
-    id2 = await km.add_key("groq", "gsk_high", "high")
-
-    # Simulate rate limits
-    from core.database import get_db
-
+async def _set(key_id, **columns):
     db = await get_db()
-    await db.execute(
-        "UPDATE api_keys SET rate_limit_remaining_tokens = ? WHERE id = ?", (100, id1)
-    )
-    await db.execute(
-        "UPDATE api_keys SET rate_limit_remaining_tokens = ? WHERE id = ?", (9000, id2)
-    )
+    for column, value in columns.items():
+        await db.execute(f"UPDATE api_keys SET {column} = ? WHERE id = ?", (value, key_id))
     await db.commit()
 
-    api_key, key_id = await km.get_available_key("groq")
-    assert api_key == "gsk_high"
-    assert key_id == id2
+
+async def _row(key_id):
+    db = await get_db()
+    return await (await db.execute("SELECT * FROM api_keys WHERE id = ?", (key_id,))).fetchone()
+
+
+def _seconds_until(timestamp):
+    return (datetime.fromisoformat(timestamp) - datetime.now(timezone.utc)).total_seconds()
+
+
+@pytest.mark.asyncio
+async def test_get_keys_without_any(km):
+    await km.toggle_key(await km.add_key("groq", "gsk_disabled"), False)
+    assert list(await km.get_keys("groq")) == []
+
+
+@pytest.mark.asyncio
+async def test_get_keys_order(km):
+    names = ["resets_late", "low", "resets_soon", "high", "unused"]
+    ids = {name: await km.add_key("groq", name) for name in names}
+    await _set(ids["low"], rate_limit_remaining_tokens=500)
+    await _set(ids["high"], rate_limit_remaining_tokens=9000)
+    # As text, "10m0s" sorts before "9s", and 90 tokens left must not beat an earlier reset.
+    await _set(ids["resets_late"], rate_limit_remaining_tokens=90,
+               rate_limit_reset_tokens="10m0s", rate_limit_resets_at="2026-01-31T12:10:00+00:00")
+    await _set(ids["resets_soon"], rate_limit_remaining_tokens=0,
+               rate_limit_reset_tokens="9s", rate_limit_resets_at="2026-01-31T12:00:09+00:00")
+
+    keys = list(await km.get_keys("groq"))
+
+    assert keys == [
+        (n, ids[n]) for n in ("unused", "high", "low", "resets_soon", "resets_late")]
+
+
+@pytest.mark.asyncio
+async def test_get_keys_decrypts_lazily_and_skips_broken_keys(km, monkeypatch, caplog):
+    broken = await km.add_key("groq", "gsk_broken")
+    await _set(broken, api_key_encrypted="not a fernet token")
+    for name in ("gsk_a", "gsk_b"):
+        await km.add_key("groq", name)
+    decrypted = []
+
+    def spy(token):
+        decrypted.append(token)
+        return decrypt_key(token)
+
+    monkeypatch.setattr("core.key_manager.decrypt_key", spy)
+    keys = await km.get_keys("groq")
+    assert decrypted == []
+    assert next(keys)[0] == "gsk_a"
+    assert len(decrypted) == 2  # the broken one and gsk_a, not gsk_b
+    assert f"Skipping key id={broken}" in caplog.text
+
+
+# ---- Reset times ----
+
+@pytest.mark.parametrize("text, seconds", [
+    ("1h2m3s", 3723), ("7m12s", 432), ("500ms", 0.5), ("2h", 7200), ("1m30.5s", 90.5),
+    ("59m59s", 3599), ("30", 30), ("1.5", 1.5), ("0s", 0), ("0", 0), ("soon", 60), ("-5s", 60),
+])
+def test_parse_duration(text, seconds):
+    assert parse_duration_to_seconds(text) == pytest.approx(seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after, seconds", [
+    ("7", 7),
+    (format_datetime(datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True), 3600),
+    (None, 900),  # keeps the reset time that is already known
+    ("garbage", 900),
+    ("9" * 400, 30 * 86400),  # must not overflow
+])
+async def test_mark_key_exhausted_honours_retry_after(km, retry_after, seconds):
+    key_id = await km.add_key("groq", "k")
+    known = datetime.now(timezone.utc) + timedelta(seconds=900)
+    await _set(key_id, rate_limit_resets_at=known.isoformat())
+    await km.mark_key_exhausted(key_id, retry_after)
+    resets_at = (await _row(key_id))["rate_limit_resets_at"]
+    assert _seconds_until(resets_at) == pytest.approx(seconds, abs=60 if seconds == 3600 else 3)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_quota_is_tracked(km):
+    reset = (datetime.now(timezone.utc) + timedelta(seconds=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    headers = rate_limit_headers(httpx.Response(200, headers={
+        "anthropic-ratelimit-requests-limit": "50",
+        "anthropic-ratelimit-requests-remaining": "49",
+        "anthropic-ratelimit-requests-reset": "not a date",
+        "anthropic-ratelimit-tokens-remaining": "38000",
+        "anthropic-ratelimit-tokens-reset": reset,
+        "request-id": "req_1",
+    }))
+    key_id = await km.add_key("anthropic", "k")
+    await km.update_rate_limits(key_id, headers)
+
+    row = await _row(key_id)
+    assert row["rate_limit_remaining_tokens"] == 38000
+    assert row["rate_limit_remaining_requests"] == 49
+    assert _seconds_until(row["rate_limit_resets_at"]) == pytest.approx(90, abs=3)
+    assert set(headers) == {
+        "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
+        "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens"}
 
 
 @pytest.mark.asyncio
