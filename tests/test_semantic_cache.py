@@ -1,207 +1,214 @@
 """
-Semantic cache tests, in two tiers.
+What the cache may answer with, checked without a server or credentials: the embedding call
+and Redis are both faked, so these run on any machine. tests/test_cache.py covers the HTTP
+behaviour and a real Redis.
 
-  test_semantic_cache_threshold_*   unit. Mocks the embedding call and the Redis
-                                    client, so the 0.9 cosine gate is exercised
-                                    with no credentials and no server. Runs by
-                                    default and in CI.
-
-  test_semantic_cache_hit_and_miss  integration. Needs a real GOOGLE_API_KEY and
-                                    a reachable Redis. Excluded by pytest.ini's
-                                    addopts; run with `pytest -m integration`.
-
-Why both: the integration test proves the real embedding API still behaves the
-way the threshold assumes. The unit tests prove OUR similarity logic is right
-regardless of what that API returns. Only the second kind can run on a fork PR,
-where repository secrets are never available.
-
-    request ──► _get_embedding ──► vector
-                                     │
-                    ┌────────────────┴────────────────┐
-                    │  cosine(vector, cached) >= 0.9  │
-                    └────────────────┬────────────────┘
-                          yes ───────┴─────── no
-                           │                   │
-                     return cached        return None
+    request ──► identical entry? ──yes──► exact hit
+                      │ no
+                      ▼
+          same caller, scope, history and numbers?
+                      │ yes
+                      ▼
+          cosine(question, cached) >= 0.9 ──yes──► semantic hit
 """
 
-import json
-import os
+import asyncio
 import time
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
 
 from cache.redis_client import RedisCache
-from core.schemas import (
-    ChatChoice,
-    ChatCompletionRequest,
-    ChatCompletionResponse,
-    ChatMessage,
-    ProviderResult,
-    Usage,
-)
+from core.schemas import ChatCompletionRequest, ChatCompletionResponse
 from gateway import main as gateway_main
 
-
-def _request(content: str) -> ChatCompletionRequest:
-    return ChatCompletionRequest(
-        model="groq-llama-3",
-        messages=[ChatMessage(role="user", content=content)],
-    )
-
-
-def _response(content: str = "42") -> ChatCompletionResponse:
-    return ChatCompletionResponse(
-        id="test-123",
-        created=int(time.time()),
-        model="groq-llama-3",
-        choices=[
-            ChatChoice(
-                index=0,
-                message=ChatMessage(role="assistant", content=content),
-                finish_reason="stop",
-            )
-        ],
-        usage=Usage(),
-    )
-
-
-def _provider_result() -> ProviderResult:
-    return ProviderResult(
-        response=_response(),
-        provider="groq",
-        latency_ms=12.0,
-        rate_limit_headers={},
-    )
-
-
-# Two unit vectors at a known angle. cos(theta) is exactly the first component of
-# `near`/`far` because `base` is the x-axis unit vector, which makes the expected
-# similarity readable rather than something you have to trust a comment about.
+# Two unit vectors at a known angle. The cosine with _BASE is exactly the first component,
+# because _BASE is the x-axis unit vector.
 _BASE = np.array([1.0, 0.0])
-_NEAR = np.array([0.95, np.sqrt(1 - 0.95**2)])   # cosine 0.95 -> above the 0.9 gate
-_FAR = np.array([0.50, np.sqrt(1 - 0.50**2)])    # cosine 0.50 -> below the 0.9 gate
-
-
-def _cache_with(stored_embedding, stored_response, scope={"model": "groq-llama-3"}):
-    """
-    A RedisCache whose Redis is a mock holding exactly one entry.
-
-    Patches the constructor's genai client away so no GOOGLE_API_KEY is needed,
-    then swaps in an AsyncMock for the three Redis calls the read path makes:
-    keys(), get(), setex().
-    """
-    with patch.object(RedisCache, "_get_embedding", return_value=None):
-        cache = RedisCache()
-
-    payload = json.dumps(
-        {
-            "embedding": stored_embedding.tolist(),
-            "response": stored_response.model_dump(exclude_unset=True),
-            "scope": scope,
-        }
-    )
-
-    cache.redis_client = AsyncMock()
-    cache.redis_client.keys.return_value = ["nexus:cache:stored"]
-    cache.redis_client.get.return_value = payload
-    return cache
-
-
-@pytest.mark.asyncio
-async def test_semantic_cache_threshold_admits_near_match():
-    """Cosine 0.95 is above the 0.9 gate, so the cached response comes back."""
-    cache = _cache_with(_BASE, _response("42"))
-
-    with patch.object(RedisCache, "_get_embedding", return_value=_NEAR):
-        cached, similarity = await cache.get_cached_response(_request("near enough"))
-
-    assert cached is not None, "0.95 similarity should clear the 0.9 threshold"
-    assert cached.choices[0].message.content == "42"
-    assert similarity == pytest.approx(0.95, abs=1e-6)
-
-
-@pytest.mark.asyncio
-async def test_semantic_cache_threshold_rejects_distant_match():
-    """Cosine 0.50 is below the gate, so nothing is returned even though an entry exists."""
-    cache = _cache_with(_BASE, _response("42"))
-
-    with patch.object(RedisCache, "_get_embedding", return_value=_FAR):
-        cached, similarity = await cache.get_cached_response(_request("something else"))
-
-    assert cached is None, "0.50 similarity must not clear the 0.9 threshold"
-    assert similarity == pytest.approx(0.50, abs=1e-6)
+_NEAR = np.array([0.95, np.sqrt(1 - 0.95**2)])  # above the 0.9 gate
+_FAR = np.array([0.50, np.sqrt(1 - 0.50**2)])   # below it
 
 
 class _FakeRedis:
-    """Just enough of a Redis to write an entry and read it back."""
+    """Just enough of a Redis for the lookup and the store. A pipeline runs at once."""
 
     def __init__(self):
-        self.data = {}
-
-    async def setex(self, key, ttl, value):
-        self.data[key] = value
-
-    async def keys(self, pattern):
-        return list(self.data)
+        self.data, self.indexes = {}, {}
 
     async def get(self, key):
         return self.data.get(key)
 
+    async def setex(self, key, ttl, value):
+        self.data[key] = value.encode()
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "change",
-    [{"model": "big-model"}, {"provider": "google"}, {"temperature": 0.1}],
-    ids=lambda c: next(iter(c)),
-)
-async def test_semantic_cache_only_hits_within_the_same_scope(change):
-    """An identical prompt is still a miss if the model, provider or temperature differs."""
-    base = {
-        "model": "tiny-model",
-        "provider": "groq",
-        "temperature": 0.9,
-        "messages": [{"role": "user", "content": "same prompt"}],
-    }
+    def pipeline(self):
+        return _FakePipeline(self.indexes)
+
+
+class _FakePipeline:
+    def __init__(self, indexes):
+        self.indexes, self.results = indexes, []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    def zadd(self, key, members):
+        self.indexes.setdefault(key, {}).update(members)
+
+    def zrange(self, key, start, end):
+        self.results.append(list(self.indexes.get(key, {})))
+
+    def zremrangebyscore(self, *args):
+        self.results.append(0)
+
+    def zremrangebyrank(self, *args):
+        pass
+
+    def expire(self, *args):
+        pass
+
+    async def execute(self):
+        return self.results
+
+
+def _cache(*embeddings):
+    """A cache on a fake Redis. `embeddings` are returned in order, one per call."""
     cache = RedisCache()
     cache.redis_client = _FakeRedis()
+    cache._get_embedding = AsyncMock(side_effect=embeddings)
+    return cache
 
-    with patch.object(RedisCache, "_get_embedding", return_value=_BASE):
-        await cache.set_cached_response(ChatCompletionRequest(**base), _response("tiny answer"))
 
-        hit, _ = await cache.get_cached_response(ChatCompletionRequest(**base))
-        assert hit.choices[0].message.content == "tiny answer"
+def _response(content="42", finish_reason="stop"):
+    return ChatCompletionResponse(
+        id="test-123", created=int(time.time()), model="m",
+        choices=[{"index": 0, "message": {"role": "assistant", "content": content},
+                  "finish_reason": finish_reason}],
+        usage={},
+    )
 
-        miss, similarity = await cache.get_cached_response(
-            ChatCompletionRequest(**{**base, **change})
-        )
-    assert miss is None
-    assert similarity == -1.0, "nothing in scope, so nothing was compared"
+
+def _request(content="hi", system=None, **extra):
+    messages = [{"role": "system", "content": system}] if system else []
+    return ChatCompletionRequest(**{
+        "model": "m", "provider": "groq", **extra,
+        "messages": [*messages, {"role": "user", "content": content}],
+    })
+
+
+async def _store(cache, request, response=None, caller="alice"):
+    await cache.set_cached_response(cache.slot(request, caller), response or _response(), "groq", "m")
+
+
+async def _lookup(cache, request, caller="alice"):
+    """Returns (hit type or None, similarity or None)."""
+    slot = cache.slot(request, caller)
+    hit = await cache.get_cached_response(slot)
+    return hit and hit.type, slot.similarity
 
 
 @pytest.mark.asyncio
-async def test_semantic_cache_treats_entries_without_a_scope_as_misses():
-    """Entries written by an older version carry no scope and must not match or raise."""
-    cache = _cache_with(_BASE, _response("42"), scope=None)
+@pytest.mark.parametrize("vector, expected, similarity", [
+    (_NEAR, "semantic", 0.95), (_FAR, None, 0.50),
+], ids=["near", "far"])
+async def test_threshold(vector, expected, similarity):
+    cache = _cache(_BASE, vector)
+    await _store(cache, _request("a question"))
+    hit, seen = await _lookup(cache, _request("another wording"))
+    assert hit == expected
+    assert seen == pytest.approx(similarity, abs=1e-6)
 
-    with patch.object(RedisCache, "_get_embedding", return_value=_BASE):
-        cached, similarity = await cache.get_cached_response(_request("anything"))
 
-    assert cached is None
-    assert similarity == -1.0
+@pytest.mark.asyncio
+async def test_no_caller_is_answered_from_anothers_entries():
+    cache = _cache(_BASE, _BASE, _BASE)
+    await _store(cache, _request("a question"), caller="alice")
+
+    assert await _lookup(cache, _request("a question"), caller="bob") == (None, None)
+    assert await _lookup(cache, _request("another wording"), caller="bob") == (None, None)
+    assert (await _lookup(cache, _request("a question"), caller="alice"))[0] == "exact"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [
+    {"model": "big-model"}, {"provider": "google"}, {"temperature": 0.1},
+    {"system": "Answer in French."}, {"content": "What is 17 * 24?"}, {"system": None},
+], ids=["model", "provider", "temperature", "system_prompt", "numbers", "no_system_prompt"])
+async def test_only_the_wording_of_the_question_may_differ(change):
+    """Every embedding here is the same, so nothing but the keys can keep these apart."""
+    base = {"content": "What is 17 * 23?", "system": "Answer in English.", "temperature": 0.9}
+    cache = _cache(_BASE, _BASE, _BASE)
+    await _store(cache, _request(**base))
+
+    assert (await _lookup(cache, _request(**{**base, "content": "17 * 23 is?"})))[0] == "semantic"
+    assert await _lookup(cache, _request(**{**base, **change})) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_the_question_is_embedded_once_per_request():
+    cache = _cache(_BASE)
+    slot = cache.slot(_request(), "alice")
+    assert await cache.get_cached_response(slot) is None
+    await cache.set_cached_response(slot, _response(), "groq", "m")
+    assert cache._get_embedding.await_count == 1
+
+    cache = _cache(None)  # failing counts too: the store must not wait for it again
+    slot = cache.slot(_request(), "alice")
+    assert await cache.get_cached_response(slot) is None
+    await cache.set_cached_response(slot, _response(), "groq", "m")
+    assert cache._get_embedding.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_identical_requests_hit_without_embeddings():
+    """No GOOGLE_API_KEY: the configuration most people run."""
+    cache = RedisCache()
+    cache.redis_client = _FakeRedis()
+    assert cache.genai_client is None
+    await _store(cache, _request())
+    assert await _lookup(cache, _request()) == ("exact", None)
+    assert await _lookup(cache, _request("hi!")) == (None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter", "tool_calls", None])
+async def test_only_finished_answers_are_stored(finish_reason):
+    cache = _cache(_BASE)
+    await _store(cache, _request(), _response(finish_reason=finish_reason))
+    assert cache.redis_client.data == {}
+
+
+@pytest.mark.asyncio
+async def test_a_slow_embedding_service_is_a_miss_and_is_then_left_alone(monkeypatch):
+    monkeypatch.setattr("cache.redis_client.EMBEDDING_TIMEOUT_SECONDS", 0.01)
+    calls = []
+
+    async def embed_content(**kwargs):
+        calls.append(kwargs)
+        await asyncio.sleep(10)
+
+    cache = RedisCache()
+    cache.genai_client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(embed_content=embed_content)))
+    assert await cache._get_embedding("x") is None
+    assert await cache._get_embedding("x") is None
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_omitted_provider_shares_the_cache_with_the_explicit_default(
     client_scope_client, monkeypatch
 ):
+    from core.schemas import ProviderResult
     monkeypatch.setattr(gateway_main.cache, "redis_client", _FakeRedis())
-    monkeypatch.setattr(gateway_main.cache, "_get_embedding", lambda text: _BASE)
-    monkeypatch.setattr(
-        gateway_main.router, "route_request", AsyncMock(return_value=_provider_result())
-    )
+    monkeypatch.setattr(gateway_main.cache, "_redis_down_until", 0)
+    monkeypatch.setattr(gateway_main.router, "route_request", AsyncMock(
+        return_value=ProviderResult(response=_response(), provider="groq")))
     body = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
 
     async def x_cache(**extra):
@@ -213,121 +220,9 @@ async def test_omitted_provider_shares_the_cache_with_the_explicit_default(
     assert await x_cache(provider="anthropic") == "MISS"
 
 
-@pytest.mark.asyncio
-async def test_semantic_cache_bypassed_when_embeddings_unavailable():
-    """
-    No GOOGLE_API_KEY means _get_embedding returns None, and both paths must
-    degrade to "no cache" rather than raising. This is the configuration most
-    contributors will actually run.
-    """
-    cache = _cache_with(_BASE, _response("42"))
-
-    with patch.object(RedisCache, "_get_embedding", return_value=None):
-        cached, similarity = await cache.get_cached_response(_request("anything"))
-        assert cached is None
-        assert similarity == -1.0
-
-        # The write path must also no-op rather than store a null embedding.
-        await cache.set_cached_response(_request("anything"), _response())
-        cache.redis_client.setex.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_semantic_cache_empty_prompt_short_circuits():
-    """An all-empty message list never reaches the embedding call at all."""
-    cache = _cache_with(_BASE, _response("42"))
-
-    request = ChatCompletionRequest(
-        model="groq-llama-3",
-        messages=[ChatMessage(role="user", content="")],
-    )
-    cached, similarity = await cache.get_cached_response(request)
-
-    assert cached is None
-    assert similarity == -1.0
-    cache.redis_client.keys.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_gateway_miss_omits_similarity_when_no_comparison_ran(
-    client_scope_client, monkeypatch
-):
-    """A disabled cache must not expose its no-comparison sentinel as a score."""
-    monkeypatch.setattr(
-        gateway_main.cache,
-        "get_cached_response",
-        AsyncMock(return_value=(None, -1.0)),
-    )
-    monkeypatch.setattr(gateway_main.cache, "set_cached_response", AsyncMock())
-    monkeypatch.setattr(
-        gateway_main.router,
-        "route_request",
-        AsyncMock(return_value=_provider_result()),
-    )
-
-    response = await client_scope_client.post(
-        "/v1/chat/completions",
-        json=_request("cache disabled").model_dump(mode="json"),
-    )
-
-    assert response.status_code == 200
-    assert response.headers["X-Cache"] == "MISS"
-    assert "X-Semantic-Similarity" not in response.headers
-
-
-@pytest.mark.asyncio
-async def test_gateway_miss_reports_similarity_when_comparison_ran(
-    client_scope_client, monkeypatch
-):
-    """A real below-threshold comparison remains visible on a cache miss."""
-    monkeypatch.setattr(
-        gateway_main.cache,
-        "get_cached_response",
-        AsyncMock(return_value=(None, 0.5)),
-    )
-    monkeypatch.setattr(gateway_main.cache, "set_cached_response", AsyncMock())
-    monkeypatch.setattr(
-        gateway_main.router,
-        "route_request",
-        AsyncMock(return_value=_provider_result()),
-    )
-
-    response = await client_scope_client.post(
-        "/v1/chat/completions",
-        json=_request("below threshold").model_dump(mode="json"),
-    )
-
-    assert response.status_code == 200
-    assert response.headers["X-Cache"] == "MISS"
-    assert response.headers["X-Semantic-Similarity"] == "0.5000"
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    not os.environ.get("GOOGLE_API_KEY"),
-    reason="needs a live GOOGLE_API_KEY and a reachable Redis",
-)
-async def test_semantic_cache_hit_and_miss():
-    """
-    End-to-end against the real embedding API and a real Redis.
-
-    Verifies the assumption the unit tests above are built on: that the live
-    embedding model actually places a trailing-whitespace variant above 0.9 and
-    an unrelated prompt below it.
-    """
-    cache = RedisCache()
-
-    request_1 = _request("What is the meaning of life?")
-    await cache.set_cached_response(request_1, _response("42"))
-
-    # Near-identical: differs only by trailing whitespace.
-    request_2 = _request("What is the meaning of life? ")
-    cached_response_2, _ = await cache.get_cached_response(request_2)
-    assert cached_response_2 is not None, "Cache missed on a semantically similar query"
-    assert cached_response_2.choices[0].message.content == "42"
-
-    # Unrelated prompt.
-    request_3 = _request("How do I bake a chocolate cake?")
-    cached_response_3, _ = await cache.get_cached_response(request_3)
-    assert cached_response_3 is None, "Cache hit on a semantically distinct query"
+def test_changing_an_alias_retires_its_old_answers():
+    cache, request = RedisCache(), _request()
+    old, new = ({"targets": [{"provider": "groq", "model": m}]} for m in ("a", "b"))
+    assert cache.slot(request, "x", old).digest == cache.slot(request, "x", old).digest
+    assert cache.slot(request, "x", old).digest != cache.slot(request, "x", new).digest
+    assert cache.slot(request, "x", old).index_key != cache.slot(request, "x", new).index_key

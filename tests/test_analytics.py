@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from prometheus_client import REGISTRY
 
+from cache.redis_client import CacheHit
 from core import pricing, request_log
 from core.config import settings
 from core.database import get_db
@@ -195,11 +196,12 @@ async def test_a_request_through_the_gateway_is_priced(client_scope_client, mock
 
 
 async def test_a_cache_hit_through_the_gateway_shows_the_saving(client_scope_client, monkeypatch):
-    async def cached(request):
-        return ChatCompletionResponse(
+    async def cached(slot):
+        response = ChatCompletionResponse(
             id="1", created=1, model="m", choices=[],
             usage={"prompt_tokens": 1000, "completion_tokens": 500},
-        ), 1.0
+        )
+        return CacheHit(response, provider="groq", provider_model="m")
     monkeypatch.setattr(gateway_main.cache, "get_cached_response", cached)
     await pricing.set_price("groq", "m", 2, 10)
     body = {"model": "m", "provider": "groq", "messages": [{"role": "user", "content": "q"}]}

@@ -30,7 +30,8 @@ os.environ.setdefault("ENCRYPTION_KEY", Fernet.generate_key().decode())
 os.environ.setdefault("GROQ_API_KEY", "")
 os.environ.setdefault("GOOGLE_API_KEY", "")
 os.environ.setdefault("ANTHROPIC_API_KEY", "")
-os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
+# Nothing listens here: the suite must never read or fill a developer's own Redis.
+os.environ["REDIS_URL"] = "redis://127.0.0.1:1/0"
 
 TEST_ADMIN_TOKEN = "test-admin-4a1f9c2e8b7d6053a1f9c2e8b7d6"
 TEST_CLIENT_TOKEN = "test-client-9e3b7a5d1c4f8206e3b7a5d1c4f8"

@@ -31,14 +31,6 @@ def _call(id, arguments, **extra):
             "function": {"name": "weather", "arguments": arguments}, **extra}
 
 
-@pytest.fixture(autouse=True)
-def no_cache(monkeypatch):
-    async def miss(*args):
-        return None, -1.0
-    monkeypatch.setattr(completions.cache, "get_cached_response", miss)
-    monkeypatch.setattr(completions.cache, "set_cached_response", miss)
-
-
 async def _exchange(client, serve, reply=None, **body):  # noqa: F811
     """Returns (what the provider was sent, the HTTP response)."""
     await key_manager.add_key("groq", "k")

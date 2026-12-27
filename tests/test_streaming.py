@@ -189,16 +189,16 @@ async def test_anthropic_stream_is_translated(client_scope_client, serve):
 
 
 @pytest.mark.asyncio
-async def test_stream_bypasses_the_cache(client_scope_client, serve, monkeypatch):
-    lookup, store = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(gateway_main.cache, "get_cached_response", lookup)
-    monkeypatch.setattr(gateway_main.cache, "set_cached_response", store)
+async def test_stream_is_served_when_the_cache_breaks(client_scope_client, serve, monkeypatch):
+    broken = AsyncMock(side_effect=RuntimeError("cache bug"))
+    monkeypatch.setattr(gateway_main.cache, "get_cached_response", broken)
+    monkeypatch.setattr(gateway_main.cache, "set_cached_response", broken)
     await key_manager.add_key("groq", "k")
     serve(Upstream(HELLO, STOP))
-    resp, _ = await _post(client_scope_client)
-    assert resp.headers["X-Cache"] == "MISS"
-    lookup.assert_not_awaited()
-    store.assert_not_awaited()
+    resp, events = await _post(client_scope_client)
+    assert events == [HELLO, STOP, "[DONE]"]
+    assert resp.headers["X-Cache"] == "BYPASS"
+    assert broken.await_count == 2  # looked up, and stored once finished
 
 
 @pytest.mark.asyncio

@@ -62,15 +62,15 @@ class Router:
         valid = ", ".join(sorted([*BUILT_IN_PROVIDERS, *custom]))
         raise ValueError(f"Unknown provider '{name}'. Valid providers: {valid}")
 
-    async def prepare(self, request: ChatCompletionRequest) -> None:
+    async def prepare(self, request: ChatCompletionRequest) -> dict | None:
         """
         Settle which provider and model are meant, so equal requests look equal from here on.
-        Afterwards `provider` is None if and only if `model` is an alias.
+        Afterwards `provider` is None if and only if `model` is an alias, whose route is returned.
         """
         if not request.provider:
-            if await get_route(request.model):
+            if route := await get_route(request.model):
                 request.provider = None
-                return
+                return route
             # Model ids can contain slashes too, such as Groq's `openai/gpt-oss-120b`.
             prefix, _, rest = request.model.partition("/")
             if rest and prefix in {*BUILT_IN_PROVIDERS, *await list_custom_providers()}:
@@ -81,6 +81,7 @@ class Router:
             await self.resolve_provider(request.provider)
         except ValueError as e:
             raise GatewayError(400, str(e), "invalid_request_error", param="provider") from e
+        return None
 
     async def route_request(
         self, request: ChatCompletionRequest, trace: RouteTrace | None = None,

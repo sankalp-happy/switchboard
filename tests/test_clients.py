@@ -13,7 +13,6 @@ from core.database import get_db
 from gateway import limits
 from gateway.auth import Caller, require_client
 from gateway.errors import GatewayError
-from gateway.main import cache
 from tests.conftest import TEST_CLIENT_TOKEN, _client
 
 CHAT = {"model": "llama", "provider": "groq", "messages": [{"role": "user", "content": "hi"}]}
@@ -32,16 +31,8 @@ def clock(monkeypatch):
 
 
 @pytest_asyncio.fixture
-async def admin(admin_client, mock_upstream, monkeypatch, clock):
+async def admin(admin_client, mock_upstream, clock):
     """An admin client, with a working fake provider behind the gateway."""
-    async def miss(*args):
-        return None, -1.0
-
-    async def skip(*args):
-        return None
-
-    monkeypatch.setattr(cache, "get_cached_response", miss)
-    monkeypatch.setattr(cache, "set_cached_response", skip)
     mock_upstream(lambda request: httpx.Response(200, json={
         "id": "x", "created": 1, "model": "llama",
         "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},

@@ -34,15 +34,6 @@ try:
 except OSError:  # pragma: no cover - only reachable on a broken install
     VERSION = "unknown"
 
-# Reported by /health. Set once at startup by the Redis probe below.
-#
-# Why this exists: RedisCache uses redis.from_url(), which is lazy and opens no
-# connection at construction, and without GOOGLE_API_KEY the cache read path
-# returns before it ever touches Redis. A wrong REDIS_PASSWORD or a dead Redis
-# was therefore completely invisible — /health said ok, requests were served,
-# and the semantic cache was simply off. The probe makes that state loud.
-_cache_status = "unknown"
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -66,18 +57,8 @@ async def lifespan(app: FastAPI):
     # Probe Redis. Fail LOUD, not closed: the cache is an optimisation, not a
     # security control, so a Redis blip should cost cache hits rather than take
     # the whole gateway down. But it must never fail silently again.
-    global _cache_status
-    try:
-        await cache.redis_client.ping()
-        _cache_status = "ok"
-        logger.info("Redis reachable; semantic cache active.")
-    except Exception as e:
-        _cache_status = "unavailable"
-        logger.error(
-            "Redis unreachable (%s): %s. Serving requests WITHOUT the semantic "
-            "cache. Check REDIS_PASSWORD and REDIS_URL.",
-            type(e).__name__, e,
-        )
+    if await cache.status() == "ok":  # logs an error itself if not
+        logger.info("Redis reachable; response cache active.")
     # Start background sweeper for expired rate-limit keys
     sweeper_task = asyncio.create_task(_rate_limit_sweeper())
     # Start background cleanup for old usage buckets
@@ -265,7 +246,7 @@ async def health_check():
     The `cache` field is how a human or a monitor sees that Redis is down —
     previously that state was completely invisible.
     """
-    return {"status": "ok", "version": VERSION, "cache": _cache_status}
+    return {"status": "ok", "version": VERSION, "cache": await cache.status()}
 
 
 if __name__ == "__main__":
