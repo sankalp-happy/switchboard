@@ -1,7 +1,7 @@
 FROM nginx:alpine
 
 # Copy the static dashboard
-COPY index.html /usr/share/nginx/html/index.html
+COPY index.html app.js styles.css /usr/share/nginx/html/
 
 # Copy nginx config template (with ${API_URL} placeholder for envsubst)
 COPY default.conf.template /etc/nginx/templates/default.conf.template

@@ -2,11 +2,17 @@ server {
     listen 3000;
     server_name _;
 
+    # The Playground's snippets send Claude Code and SDK traffic through this port, and long
+    # conversations or images pass the 1m default.
+    client_max_body_size 32m;
+
     # Serve the static dashboard
     location / {
         root /usr/share/nginx/html;
         index index.html;
         try_files $uri $uri/ /index.html;
+        # After an upgrade, a cached app.js must not run against a new index.html.
+        add_header Cache-Control no-cache;
     }
 
     # Reverse-proxy all API calls to the gateway (Docker-internal)
