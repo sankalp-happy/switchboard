@@ -7,21 +7,21 @@
 # .github/dependabot.yml) proposes the upgrades.
 
 # --- Web framework -----------------------------------------------------------
-fastapi==0.141.1
-uvicorn==0.52.4
+fastapi==0.168.4
+uvicorn==0.58.0
 
 # --- HTTP client -------------------------------------------------------------
 # Every provider adapter talks to its upstream over httpx directly. There is no
 # vendor SDK dependency here on purpose: providers/openai_compat.py
 # covers the vendors with OpenAI-compatible REST endpoints (Groq and Google), and providers/anthropic_provider.py translates to /v1/messages.
-httpx==0.28.1
+httpx==0.29.0
 
 # --- Cache -------------------------------------------------------------------
 redis==5.0.3
 
 # --- Schemas / settings ------------------------------------------------------
-pydantic==2.13.4
-pydantic-settings==2.15.0
+pydantic==2.14.4
+pydantic-settings==2.16.4
 
 # --- Embeddings (semantic cache; optional at runtime) ------------------------
 # Without GOOGLE_API_KEY the cache disables itself and requests are still
@@ -31,12 +31,12 @@ google-genai==1.64.0
 # 3.11 and the Dockerfile ships 3.11-slim, so 2.4.x is the last usable line.
 # Dependabot will keep proposing 2.5.x; it cannot install here. Lift this only
 # together with the Python floor in ci.yml and the Dockerfile.
-numpy==2.4.6
+numpy==2.5.5
 
 # --- Storage / crypto --------------------------------------------------------
 aiosqlite==0.22.1
 cryptography==50.0.0
 
 # --- Observability -----------------------------------------------------------
-prometheus-client==0.26.0
-prometheus-fastapi-instrumentator==8.1.0
+prometheus-client==0.27.0
+prometheus-fastapi-instrumentator==8.1.1
