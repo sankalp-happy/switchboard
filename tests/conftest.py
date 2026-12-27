@@ -43,8 +43,10 @@ os.environ.setdefault("CLIENT_TOKENS", f"{TEST_CLIENT_TOKEN},{TEST_CLIENT_TOKEN_
 
 # ---- nothing above this line may import anything reaching core.config ----
 
+from functools import partial  # noqa: E402
 from unittest.mock import AsyncMock  # noqa: E402
 
+import httpx  # noqa: E402
 import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
@@ -94,6 +96,21 @@ def stub_router(monkeypatch):
     stub = AsyncMock(side_effect=RuntimeError("stubbed router: no provider call"))
     monkeypatch.setattr(gateway_main.router, "route_request", stub)
     return stub
+
+
+@pytest.fixture
+def mock_upstream(monkeypatch):
+    """
+    Call with a handler to stand in for every provider's HTTP API. The adapters,
+    router and gateway all run for real; only the network is fake.
+    """
+    def install(handler):
+        # `AsyncClient` here was imported before the patch, so this does not recurse,
+        # and the fixtures below keep talking to the gateway.
+        monkeypatch.setattr(
+            httpx, "AsyncClient", partial(AsyncClient, transport=httpx.MockTransport(handler))
+        )
+    return install
 
 
 @pytest_asyncio.fixture

@@ -6,6 +6,8 @@ from pathlib import Path
 import asyncio
 import logging
 
+import httpx
+
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from core.schemas import ChatCompletionRequest, ChatCompletionResponse
@@ -13,6 +15,7 @@ from core.config import settings
 from core.database import init_db, cleanup_old_buckets
 from core.key_manager import key_manager
 from core.metrics import CACHE_HITS, CACHE_MISSES, ACTIVE_KEYS
+from providers.base import UnsupportedParameterError
 from routing.router import Router
 from cache.redis_client import RedisCache
 from gateway.admin import admin_router
@@ -242,7 +245,32 @@ router = Router()
 cache = RedisCache()
 
 
+def _error_response(status_code: int, error: dict) -> JSONResponse:
+    """The OpenAI error shape. Clients read error.message / error.type / error.param."""
+    return JSONResponse(status_code=status_code, content={"error": error})
+
+
+def _upstream_rejection(response: httpx.Response) -> JSONResponse:
+    """
+    Pass on a provider's 4xx with its own message. Parameters are forwarded without
+    checking them, so this is how a caller learns that the provider refused one.
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, list) and body:  # Google wraps some errors in a list
+        body = body[0]
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        error = {"message": response.text[:500] or f"Provider returned {response.status_code}"}
+    return _error_response(response.status_code, {"type": "upstream_error", **error})
+
+
+# exclude_unset: callers append the returned message to their next request, and some
+# providers reject keys that are null only because we declared them.
 @app.post("/v1/chat/completions", response_model=ChatCompletionResponse,
+          response_model_exclude_unset=True,
           dependencies=[Depends(require_client)])
 async def chat_completions(request: ChatCompletionRequest, response: Response):
     # Streaming is modelled in the schema but not implemented, and this used to
@@ -308,6 +336,13 @@ async def chat_completions(request: ChatCompletionRequest, response: Response):
         if highest_similarity > -1.0:
             response.headers["X-Semantic-Similarity"] = f"{highest_similarity:.4f}"
         return provider_result.response
+    except UnsupportedParameterError as e:
+        return _error_response(
+            400, {"message": str(e), "type": "unsupported_parameter", "param": e.param}
+        )
+    except httpx.HTTPStatusError as e:
+        # The router only lets a 4xx through that every key would get.
+        return _upstream_rejection(e.response)
     except Exception as e:
         logger.error(f"Provider request failed: {str(e)}")
         raise HTTPException(status_code=502, detail=f"Bad Gateway: {str(e)}")

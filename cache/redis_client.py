@@ -47,6 +47,18 @@ class RedisCache:
             logger.error("Error generating embedding: %s", e)
             return None
 
+    def _cache_text(self, request: ChatCompletionRequest) -> str:
+        """
+        The prompt as one string to embed, or "" when the request must bypass the cache.
+        A tool call depends on state outside the prompt, and only text can be embedded.
+        """
+        if request.tools or request.model_extra.get("functions"):
+            return ""
+        if any(m.role == "tool" or m.tool_calls or not isinstance(m.content, str)
+               for m in request.messages):
+            return ""
+        return " ".join(m.content for m in request.messages if m.content)
+
     def _scope(self, request: ChatCompletionRequest) -> Dict[str, Any]:
         """
         Everything besides the messages that can change the output. A cached entry
@@ -67,7 +79,7 @@ class RedisCache:
     async def get_cached_response(self, request: ChatCompletionRequest) -> Tuple[Optional[ChatCompletionResponse], float]:
         """Fetch a cached response if available using semantic caching, and return the highest similarity."""
         # 1. Combine messages into a single text for embedding
-        messages_text = " ".join([m.content for m in request.messages if m.content])
+        messages_text = self._cache_text(request)
         if not messages_text:
             return None, -1.0
             
@@ -126,7 +138,10 @@ class RedisCache:
     async def set_cached_response(self, request: ChatCompletionRequest, response: ChatCompletionResponse):
         """Store a response in the cache along with its embedding."""
         
-        messages_text = " ".join([m.content for m in request.messages if m.content])
+        messages_text = self._cache_text(request)
+        if not messages_text:
+            return
+
         request_embedding = self._get_embedding(messages_text)
         
         if request_embedding is None:

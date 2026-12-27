@@ -1,0 +1,60 @@
+import time
+import httpx
+
+from providers.base import LLMProvider, TIMEOUT, rate_limit_headers
+from core.schemas import ChatCompletionRequest, ChatCompletionResponse, ProviderResult
+
+
+class OpenAICompatProvider(LLMProvider):
+    """
+    Shared adapter for vendors with an OpenAI-compatible endpoint. Requests and
+    responses pass through as they are; subclasses supply `name`, `base_url` and a key.
+    """
+    name: str
+    base_url: str
+
+    def __init__(self, api_key: str):
+        self.api_key = api_key
+        self.headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+
+    async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
+        payload = request.model_dump(exclude_unset=True, exclude={"provider"})
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            start = time.time()
+            response = await client.post(self.base_url, headers=self.headers, json=payload)
+            response.raise_for_status()
+            latency_ms = (time.time() - start) * 1000
+            data = response.json()
+
+        # Fill in what a partial response may leave out, keep everything else.
+        choices = [
+            {
+                **item,
+                "index": item.get("index", i),
+                "message": {"role": "assistant", "content": None, **(item.get("message") or {})},
+            }
+            for i, item in enumerate(data.get("choices") or [])
+        ]
+        now = int(time.time())
+        chat_response = ChatCompletionResponse(**{
+            **data,
+            "id": data.get("id") or f"chatcmpl-{now}",
+            "object": "chat.completion",
+            "created": data.get("created") or now,
+            "model": data.get("model") or request.model,
+            "choices": choices,
+            "usage": data.get("usage") or {},
+        })
+
+        return ProviderResult(
+            response=chat_response,
+            provider=self.name,
+            latency_ms=latency_ms,
+            rate_limit_headers=rate_limit_headers(response),
+        )
+
+    async def health_check(self) -> bool:
+        return bool(self.api_key)

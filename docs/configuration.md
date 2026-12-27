@@ -95,6 +95,6 @@ Not configurable. Change requires a code edit.
 | `SWEEPER_INTERVAL_SECONDS` | `5` | `gateway/main.py:86` | Rate-limit sweeper period |
 | `USAGE_CLEANUP_INTERVAL_SECONDS` | `600` | `gateway/main.py:101` | Usage bucket cleanup period |
 | usage bucket retention | 25 hours | `core/database.py:160` | How long minute buckets are kept |
-| provider HTTP timeout | `30.0` seconds | each `providers/*.py` | Per-request upstream timeout |
-| Anthropic `max_tokens` | `1024` | `providers/anthropic_provider.py` | The Anthropic API requires it; there is no field on `ChatCompletionRequest` to source it from |
+| `TIMEOUT` | `30.0` seconds, `120.0` for reads | `providers/base.py` | Upstream timeout. The read value is the longest silence allowed, so without streaming it bounds how long a completion may take |
+| `DEFAULT_MAX_TOKENS` | `8192` | `providers/anthropic_provider.py` | Used when the caller sets neither `max_tokens` nor `max_completion_tokens`, because the Anthropic API requires one |
 | duration parse fallback | `60.0` seconds | `core/key_manager.py:98` | Used when a reset-duration header cannot be parsed |

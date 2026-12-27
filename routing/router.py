@@ -20,6 +20,7 @@ from core.metrics import (
     KEY_SWITCHES,
     TOKENS_PROCESSED,
 )
+from providers.base import UnsupportedParameterError
 from providers.groq_provider import GroqProvider
 from providers.google_provider import GoogleProvider
 from providers.anthropic_provider import AnthropicProvider
@@ -105,6 +106,9 @@ class Router:
                     logger.warning(f"Failed to record usage for key {key_id}: {e}")
 
                 return result
+
+            except UnsupportedParameterError:
+                raise  # nothing was sent, and no other key would change that
 
             except httpx.HTTPStatusError as e:
                 status = e.response.status_code

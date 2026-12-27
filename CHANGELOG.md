@@ -7,7 +7,30 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Tool calling, on all three providers.** `tools`, `tool_choice`, `tool_calls`, `tool`
+  messages and null `content` are accepted, and tool calls are returned. Anthropic requests
+  and responses are translated both ways.
+- **Content parts**, including images.
+- **Every other chat parameter reaches the provider**, `max_tokens` included. The Anthropic
+  adapter returns HTTP 400 for a parameter it cannot translate. Previously anything
+  SwitchBoard did not know was silently dropped.
+
+### Changed
+
+- **`temperature` no longer defaults to 0.7.** Unset now means the provider's default.
+  Anthropic requests used to be sent 0.7, which current Claude models reject.
+- **A provider's 4xx response is passed on** with its status and message, in the OpenAI
+  error shape, instead of as a generic 502.
+- **Upstream read timeout raised from 30 to 120 seconds**, because completions are no longer
+  capped at 1024 tokens on Anthropic. The latency histogram gained 60s and 120s buckets.
+- **Groq and Google share one adapter**, `providers/openai_compat.py`.
+
 ### Fixed
+
+- **Anthropic replies are no longer cut off at 1024 tokens or reduced to their first content
+  block.** The limit is the caller's `max_tokens`, or 8192 when unset.
 
 - **Failover no longer skips a healthy key.** When the best key was not the first one in
   the database, the first key was never tried, and the request failed with a key still

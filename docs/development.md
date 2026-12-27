@@ -93,7 +93,8 @@ Ten files, roughly 1900 lines.
 | `test_token_exhaustion.py` | 248 | The `scripts/token_exhaustion.py` load generator itself |
 | `test_usage_tracking.py` | 246 | Minute buckets, aggregation windows, cleanup |
 | `test_key_manager.py` | 202 | Encryption round-trip, masking, header and duration parsing, selection order, exhaustion, sweeper |
-| `test_routing.py` | 189 | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
+| `test_chat_parameters.py` | 296 | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
+| `test_routing.py` | 214 | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
 | `test_admin_api.py` | 133 | Admin CRUD, `/health`, and that `app.version` tracks the `VERSION` file |
 | `test_provider_routing.py` | 102 | Per-request provider selection |
 | `test_stream_rejection.py` | 67 | `stream: true` returns 400 in the OpenAI error shape |

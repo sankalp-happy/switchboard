@@ -30,8 +30,8 @@ the gateway restarts.
 ### Latency buckets
 
 `switchboard_provider_latency_seconds` uses explicit buckets:
-`0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0`. The top bucket matches the adapters' 30-second
-HTTP timeout, so anything landing in `+Inf` is a timeout or a client-side failure rather
+`0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0`. The top bucket matches the
+adapters' 120-second read timeout, so anything landing in `+Inf` is a timeout or a client-side failure rather
 than a slow response.
 
 Only successful calls are observed. Failed attempts appear in `provider_requests_total` with

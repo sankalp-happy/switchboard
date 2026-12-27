@@ -56,7 +56,9 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
    `X-Semantic-Similarity` *only if a comparison actually ran* (`highest_similarity > -1.0`).
    When the cache is disabled or the prompt was empty no similarity was computed, and
    reporting a sentinel value would be a lie.
-7. **Errors.** Any exception escaping the router becomes `HTTPException(502)` with the
+7. **Errors.** A parameter an adapter cannot translate returns 400, and a 4xx the router
+   does not retry returns the provider's own status and message, both in the OpenAI error
+   shape. Any other exception escaping the router becomes `HTTPException(502)` with the
    underlying message in `detail`.
 
 ```

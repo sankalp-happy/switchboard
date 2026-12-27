@@ -12,7 +12,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 
 ## Features
 
-- **OpenAI-Compatible API** — `/v1/chat/completions` works with any OpenAI client library for ordinary chat completions. Streaming and tool calling are not supported; see [Limitations](#limitations).
+- **OpenAI-Compatible API** — `/v1/chat/completions` works with any OpenAI client library, including tool calling and content parts. Streaming is not supported; see [Limitations](#limitations).
 - **Semantic Caching** — Embedding-based similarity cache (powered by Google Gemini embeddings + Redis) that returns cached responses for semantically similar prompts, saving tokens and latency. Sends prompt text to Google; see [Data handling](#data-handling). Optional — leave `GOOGLE_API_KEY` unset to disable.
 - **Automatic Key Rotation** — Register multiple API keys per provider; the router picks the key with the most remaining quota and automatically fails over on 429 rate limits or auth errors.
 - **Per-Request Provider Selection** — Optionally set `provider` in the request body to target a specific vendor.
@@ -393,6 +393,7 @@ Test modules:
 | `tests/test_routing.py`     | Router failover and key selection    |
 | `tests/test_semantic_cache.py` | Embedding-based cache logic       |
 | `tests/test_provider_routing.py` | Provider selection via request  |
+| `tests/test_chat_parameters.py` | Tools, content parts, parameter forwarding, Anthropic translation |
 | `tests/test_token_exhaustion.py` | Rate-limit exhaustion scenarios |
 
 ---
@@ -415,6 +416,7 @@ switchboard/
 │   └── router.py            # Key-availability-based routing + failover
 ├── providers/
 │   ├── base.py                  # Abstract LLMProvider interface
+│   ├── openai_compat.py         # Shared adapter for OpenAI-compatible endpoints
 │   ├── groq_provider.py         # Groq (OpenAI-compatible endpoint)
 │   ├── google_provider.py       # Google Gemini (OpenAI-compatible endpoint)
 │   └── anthropic_provider.py    # Anthropic (translates to /v1/messages)
@@ -524,10 +526,11 @@ Things SwitchBoard does not currently do. These are known and tracked in
   body and returns an OpenAI-compatible error (`{"error": {"message": "...", "type": "unsupported_parameter", "param": "stream"}}`)
   rather than silently ignoring the parameter. `stream: false` and omitting `stream`
   both work as normal (non-streamed). Do not rely on streaming.
-- **OpenAI compatibility is partial.** Ordinary chat completions work with an OpenAI
-  client. Tool and function calling, streaming, and less common parameters are not
-  implemented or not verified against the OpenAI contract. Treat "drop-in" as covering
-  the common path, not the whole API.
+- **OpenAI compatibility depends on the provider.** Groq and Google receive your request
+  as you sent it, so they accept or reject parameters themselves. Anthropic requests are
+  translated, and a parameter with no equivalent (such as `seed`) returns HTTP 400 rather
+  than being ignored. Claude's thinking is not returned, so it cannot be sent back between
+  tool calls. See [docs/providers.md](docs/providers.md). Only `/v1/chat/completions` exists.
 - **The gateway container runs as root.**
 - **SQLite means one writer.** Fine for a single gateway instance; it is not a
   horizontally-scalable configuration store.
