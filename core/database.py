@@ -144,6 +144,14 @@ async def get_db() -> aiosqlite.Connection:
         return _db_conn
 
 
+async def close_db() -> None:
+    """Without this the connection's thread keeps the process alive after shutdown."""
+    global _db_conn
+    db, _db_conn = _db_conn, None
+    if db is not None:
+        await db.close()
+
+
 async def init_db():
     """Initialize the database schema. Called once at startup."""
     logger.info(f"Initializing SQLite database at {DB_PATH}")

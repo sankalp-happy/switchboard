@@ -619,8 +619,9 @@ configure() {
 
     printf '\n'
     resolve_ports
-    ok "Host ports settled $(printf '%sgateway %s %s admin %s %s redis %s%s' \
-        "$GREY" "$GATEWAY_PORT" "$BULLET" "$ADMIN_UI_PORT" "$BULLET" "$REDIS_PORT" "$RESET")"
+    ok "Host ports settled $(printf '%sgateway %s %s admin %s%s' \
+        "$GREY" "$GATEWAY_PORT" "$BULLET" "$ADMIN_UI_PORT" "$RESET")"
+    warn_unknown_settings
 
     chmod 600 "$ENV_FILE"
 
@@ -640,6 +641,18 @@ configure() {
     fi
 
     mkdir -p data
+}
+
+# The gateway warns about misspelled settings itself, but in a container it never sees .env:
+# Compose passes on the names it knows and silently drops the rest.
+warn_unknown_settings() {
+    [[ -f "$ENV_EXAMPLE" ]] || return 0
+    local name
+    for name in $(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=.*/\2/p' "$ENV_FILE" | sort -u); do
+        case "$name" in COMPOSE_*|DOCKER_*) continue ;; esac
+        grep -q "^${name}=" "$ENV_EXAMPLE" \
+            || warn "$name in $ENV_FILE is not a SwitchBoard setting and has no effect — see $ENV_EXAMPLE."
+    done
 }
 
 # configure_provider_key <VAR> <label> <url> <purpose>

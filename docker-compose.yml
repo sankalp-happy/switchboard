@@ -1,6 +1,13 @@
 services:
   gateway:
     build: .
+    restart: unless-stopped
+    # The server runs as an unprivileged user. These four are for docker-entrypoint.sh,
+    # which starts as root to fix the volume's ownership; switching user drops them.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, SETGID, SETUID]
     ports:
       - "${GATEWAY_PORT:-8000}:8000"
     environment:
@@ -13,8 +20,16 @@ services:
       - CLIENT_TOKENS=${CLIENT_TOKENS}
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
       - SQLITE_DB_PATH=/app/data/switchboard.db
+      - CACHE_TTL_SECONDS=${CACHE_TTL_SECONDS:-3600}
+      - CACHE_SIMILARITY_THRESHOLD=${CACHE_SIMILARITY_THRESHOLD:-0.9}
+      - BREAKER_FAILURES=${BREAKER_FAILURES:-5}
+      - BREAKER_COOLDOWN_SECONDS=${BREAKER_COOLDOWN_SECONDS:-30}
+      - REQUEST_LOG_RETENTION_DAYS=${REQUEST_LOG_RETENTION_DAYS:-90}
+      - LOG_FORMAT=${LOG_FORMAT:-text}
     depends_on:
-      - redis
+      # The gateway runs without Redis, but only looks for it once, at startup.
+      redis:
+        condition: service_healthy
     volumes:
       # The repo is deliberately NOT bind-mounted. `- .:/app` carried .env into
       # the container, which meant ENCRYPTION_KEY sat next to the database it
@@ -31,6 +46,7 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     # Deliberately NOT published to the host. The gateway reaches Redis at
     # redis:6379 over the compose network; publishing it exposed the semantic
     # cache — every prompt and every response — to anything that could route
@@ -41,9 +57,20 @@ services:
     # substituting empty, which would produce `redis-server --requirepass`
     # with a missing argument and a container that exits on startup.
     command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required - run ./setup.sh to generate one}
+    environment:
+      # Read by redis-cli, here and in setup.sh. Not on its command line, where it
+      # would show up in the process list.
+      - REDISCLI_AUTH=${REDIS_PASSWORD}
+    healthcheck:
+      # redis-cli exits 0 even when the server answers with an error.
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   admin-ui:
     build: ./vis
+    restart: unless-stopped
     ports:
       - "${ADMIN_UI_PORT:-3000}:3000"
     environment:
@@ -53,6 +80,7 @@ services:
 
   prometheus:
     image: prom/prometheus:latest
+    restart: unless-stopped
     ports:
       - "${PROMETHEUS_PORT:-9090}:9090"
     volumes:
@@ -67,6 +95,7 @@ services:
 
   grafana:
     image: grafana/grafana:latest
+    restart: unless-stopped
     ports:
       - "${GRAFANA_PORT:-3001}:3000"
     # Anonymous viewing is deliberately NOT enabled. Grafana is published on

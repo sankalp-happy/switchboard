@@ -225,6 +225,18 @@ else
     pass "docker-compose.yml does not bind-mount the repo (.env stays out of the container)"
 fi
 
+# ---- 8c. The gateway does not run as root --------------------------------
+#
+# `docker compose exec` starts as root whatever the server runs as, so this reads
+# the user of PID 1 instead.
+gateway_uid="$(docker compose exec -T gateway cat /proc/1/status 2>/dev/null | awk '/^Uid:/{print $2}')"
+case "$gateway_uid" in
+    "") printf '  %s- skipped the root check (no gateway container found from here)%s\n' "$DIM" "$RESET" ;;
+    0)  fail "The gateway process runs as root" \
+             "Rebuild the image, and do not override its entrypoint: docker-entrypoint.sh drops root." ;;
+    *)  pass "The gateway process does not run as root (uid ${gateway_uid})" ;;
+esac
+
 # ---- 9. Grafana requires a login ----------------------------------------
 #
 # Static check first: the compose file is the only place anonymous access can
