@@ -187,3 +187,24 @@ async def test_router_raises_when_all_keys_exhausted():
 
         with pytest.raises(Exception, match="All API keys exhausted"):
             await router.route_request(_make_request())
+
+
+@pytest.mark.asyncio
+async def test_router_tries_every_key_when_the_best_is_not_first():
+    """Best key B (id 2) fails with 503: key A (id 1) must still be tried, once each."""
+    key_a = await key_manager.add_key("groq", "gsk_key_a", "a")
+    await key_manager.add_key("groq", "gsk_key_b", "b")
+    # A has known remaining quota, B has never been used, so B is picked as best.
+    await key_manager.update_rate_limits(key_a, {"x-ratelimit-remaining-tokens": "5000"})
+
+    response_503 = httpx.Response(503, request=httpx.Request("POST", "http://groq"))
+    error_503 = httpx.HTTPStatusError("down", request=response_503.request, response=response_503)
+
+    with patch("routing.router.GroqProvider") as MockProvider:
+        MockProvider.return_value.generate = AsyncMock(side_effect=error_503)
+
+        with pytest.raises(Exception, match=r"Tried 2 key\(s\)"):
+            await Router().route_request(_make_request())
+
+    tried = [call.kwargs["api_key"] for call in MockProvider.call_args_list]
+    assert tried == ["gsk_key_b", "gsk_key_a"]
