@@ -1,9 +1,9 @@
 import time
-import httpx
 from contextlib import aclosing
 from typing import AsyncIterator
 
-from providers.base import LLMProvider, TIMEOUT, rate_limit_headers
+from core import http
+from providers.base import LLMProvider, rate_limit_headers
 from core.schemas import ChatCompletionRequest, ChatCompletionResponse, ProviderResult
 
 
@@ -24,12 +24,11 @@ class OpenAICompatProvider(LLMProvider):
 
     async def generate(self, request: ChatCompletionRequest) -> ProviderResult:
         payload = request.model_dump(exclude_unset=True, exclude={"provider"})
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            start = time.time()
-            response = await client.post(self.base_url, headers=self.headers, json=payload)
-            response.raise_for_status()
-            latency_ms = (time.time() - start) * 1000
-            data = response.json()
+        start = time.time()
+        response = await http.client().post(self.base_url, headers=self.headers, json=payload)
+        response.raise_for_status()
+        latency_ms = (time.time() - start) * 1000
+        data = response.json()
 
         # Fill in what a partial response may leave out, keep everything else.
         choices = [
@@ -71,9 +70,6 @@ class OpenAICompatProvider(LLMProvider):
                 chunk["usage"] = chunk.get("usage") or groq.get("usage")
                 yield chunk
 
-    async def health_check(self) -> bool:
-        return bool(self.api_key)
-
 
 class CustomProvider(OpenAICompatProvider):
     """A provider added at runtime through POST /admin/providers."""
@@ -83,6 +79,3 @@ class CustomProvider(OpenAICompatProvider):
         self.name = name
         # Stored the way OpenAI clients take it, without the endpoint path.
         self.base_url = f"{base_url}/chat/completions"
-
-    async def get_cost_per_token(self) -> dict[str, float]:
-        return {"input": 0.0, "output": 0.0}  # unknown

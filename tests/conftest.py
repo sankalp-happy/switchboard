@@ -51,9 +51,11 @@ import pytest  # noqa: E402
 import pytest_asyncio  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 
+from core import http  # noqa: E402
 from core.database import get_db, init_db  # noqa: E402
 from gateway import main as gateway_main  # noqa: E402
 from gateway.main import app  # noqa: E402
+from routing.breaker import breakers  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -110,6 +112,8 @@ def mock_upstream(monkeypatch):
         monkeypatch.setattr(
             httpx, "AsyncClient", partial(AsyncClient, transport=httpx.MockTransport(handler))
         )
+        # Makes the next provider call build a new shared client, from the patched class.
+        monkeypatch.setattr(http, "_client", None)
     return install
 
 
@@ -124,7 +128,9 @@ async def clean_db():
     db = await get_db()
     await db.execute("DELETE FROM api_keys")
     await db.execute("DELETE FROM provider_config")
+    await db.execute("DELETE FROM model_routes")
     await db.commit()
+    breakers.clear()
     # Deliberately NOT closed. core/database.py:64 caches the connection in a
     # module-level singleton and returns it without checking whether it is
     # still open, so closing here leaves every later get_db() handing back a

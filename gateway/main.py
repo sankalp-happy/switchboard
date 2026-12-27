@@ -8,6 +8,7 @@ import logging
 
 from prometheus_fastapi_instrumentator import Instrumentator
 
+from core import http
 from core.config import settings
 from core.database import init_db, cleanup_old_buckets
 from core.key_manager import key_manager
@@ -85,6 +86,7 @@ async def lifespan(app: FastAPI):
     yield
     sweeper_task.cancel()
     cleanup_task.cancel()
+    await http.close()
     logger.info("Switchboard gateway shutting down.")
 
 

@@ -144,11 +144,9 @@ async def test_router_switches_key_on_429():
     mock_result = _make_provider_result()
 
     # First call raises 429, second succeeds
-    mock_response_429 = MagicMock()
-    mock_response_429.status_code = 429
-    mock_response_429.request = MagicMock()
+    response_429 = httpx.Response(429, request=httpx.Request("POST", "http://groq"))
     error_429 = httpx.HTTPStatusError(
-        "rate limited", request=mock_response_429.request, response=mock_response_429
+        "rate limited", request=response_429.request, response=response_429
     )
 
     call_count = 0
@@ -172,15 +170,13 @@ async def test_router_switches_key_on_429():
 
 
 @pytest.mark.asyncio
-async def test_router_raises_when_all_keys_exhausted():
-    """Router should raise when every key returns 429."""
+async def test_router_raises_the_429_when_all_keys_exhausted():
+    """The caller should learn that it is a rate limit, not that the gateway broke."""
     await key_manager.add_key("groq", "gsk_only_key", "only")
 
-    mock_response_429 = MagicMock()
-    mock_response_429.status_code = 429
-    mock_response_429.request = MagicMock()
+    response_429 = httpx.Response(429, request=httpx.Request("POST", "http://groq"))
     error_429 = httpx.HTTPStatusError(
-        "rate limited", request=mock_response_429.request, response=mock_response_429
+        "rate limited", request=response_429.request, response=response_429
     )
 
     MockProvider = MagicMock()
@@ -189,7 +185,7 @@ async def test_router_raises_when_all_keys_exhausted():
         instance = MockProvider.return_value
         instance.generate = AsyncMock(side_effect=error_429)
 
-        with pytest.raises(Exception, match="All API keys exhausted"):
+        with pytest.raises(httpx.HTTPStatusError, match="rate limited"):
             await router.route_request(_make_request())
 
 
@@ -208,7 +204,7 @@ async def test_router_tries_every_key_when_the_best_is_not_first():
     with patch.dict("routing.router.BUILT_IN_PROVIDERS", groq=MockProvider):
         MockProvider.return_value.generate = AsyncMock(side_effect=error_503)
 
-        with pytest.raises(Exception, match=r"Tried 2 key\(s\)"):
+        with pytest.raises(Exception, match=r"2 attempt\(s\) failed"):
             await Router().route_request(_make_request())
 
     tried = [call.kwargs["api_key"] for call in MockProvider.call_args_list]
