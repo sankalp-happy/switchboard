@@ -102,12 +102,12 @@ A request bypasses the cache if it uses tools or content parts, if it sends one 
 
 | Code | When |
 |---|---|
-| 400 | Unknown provider. A field the target cannot take. `models`, `route`, `service_tier` or `speed` with a [limited token](auth.md#limits-and-budgets). A 400 from the provider |
+| 400 | The body does not match the schema. Unknown provider. A field the target cannot take. `models`, `route`, `service_tier` or `speed` with a [limited token](auth.md#limits-and-budgets). A 400 from the provider |
 | 401 | No token, or a malformed `Authorization` header |
 | 403 | The token is unknown, disabled or expired. Or `model_not_allowed` or `model_not_priced`, see [auth.md](auth.md#limits-and-budgets) |
 | 402, 403, 404, 413 | From the provider, if no other target could answer |
 | 413 | The body is larger than 32 MB |
-| 422 | The body does not match the schema. `/v1/messages` and `/v1/responses` answer 400 instead. Also a 422 from the provider |
+| 422 | From the provider |
 | 429 | A limit of the token (`rate_limit_exceeded`), its budget (`insufficient_quota`), or every key of the provider is rate limited |
 | 502 | The provider failed or could not be reached, with every key and target |
 | 503 | No usable key for the provider, or the database could not check the token |
@@ -119,7 +119,7 @@ error is returned: a 429 with the shortest wait first, then another 4xx, then th
 
 ### Error shape
 
-Errors from the gateway's pipeline and from providers use OpenAI's shape:
+Every error uses OpenAI's shape, except on `/v1/messages`, which uses Anthropic's:
 
 ```json
 {"error": {"message": "This token may not use the model 'x'.", "type": "invalid_request_error",
@@ -127,12 +127,8 @@ Errors from the gateway's pipeline and from providers use OpenAI's shape:
 ```
 
 `param` and `code` are present only when they are known. A provider's own error fields are kept.
-Provider keys and upstream URLs are removed from messages.
-
-On `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`, errors from the token check and from
-body validation have FastAPI's shape instead: `{"detail": ...}`. `/v1/messages` and
-`/v1/responses` render every error in their own format. The 413 for a body with a
-`Content-Length` over 32 MB has the OpenAI shape on every route.
+Provider keys and upstream URLs are removed from messages. The 413 for a body with a
+`Content-Length` over 32 MB has the OpenAI shape on every route, `/v1/messages` included.
 
 ---
 
@@ -154,7 +150,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `messages` | list | required | Each has `role`, `content` (string, list of content parts, or null), and optionally `tool_calls` and `tool_call_id` |
 | `provider` | string | unset | See [Choosing a model](#choosing-a-model) |
 | `temperature` | number | unset | Unset means the provider's default |
-| `max_tokens`, `max_completion_tokens` | integer | unset | Anthropic needs a limit, so it gets 8192 when both are unset |
+| `max_tokens`, `max_completion_tokens` | integer | unset | Anthropic needs a limit, so it gets 8192 when both are unset. A provider at `api.openai.com` always gets `max_completion_tokens`, because OpenAI's reasoning models refuse the other name |
 | `n` | integer | unset | 1 to 128. Anthropic accepts only 1 |
 | `tools`, `tool_choice`, `parallel_tool_calls` | | unset | OpenAI's shape for every provider |
 | `stream` | boolean | `false` | See [Streaming](#streaming) |
@@ -329,8 +325,7 @@ Every error has Anthropic's shape, and the id is also in the `request-id` header
 {"type": "error", "error": {"type": "rate_limit_error", "message": "..."}, "request_id": "..."}
 ```
 
-An error that Anthropic itself sent keeps its type and message, except for a 401. A body that does
-not match the schema gets 400, not 422.
+An error that Anthropic itself sent keeps its type and message, except for a 401.
 
 ## POST /v1/messages/count_tokens
 

@@ -22,9 +22,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `provider` in the request to avoid this.
 - **Failures have other status codes.** An unknown provider is 400, no usable key is 503, and rate
   limits on every key are 429 with `Retry-After`. All three were 502.
-- **A 502 has the OpenAI error shape**, `{"error": {"message", "type"}}`, instead of `{"detail"}`.
-  On `/v1/chat/completions`, a missing or wrong token (401, 403) and a malformed body (422) still
-  answer with `{"detail"}`.
+- **Every `/v1` error has the shape its client library expects**: `{"error": {"message", "type"}}`
+  instead of `{"detail"}`, or Anthropic's shape on `/v1/messages`. A malformed body is now 400, as at
+  OpenAI, instead of 422. `/admin` errors still have `{"detail"}`.
 - **Settings are checked at startup.** A value out of range stops the gateway. A name in `.env` that
   is not a setting causes a warning.
 - **The gateway container no longer runs as root.** The server runs as user 10001. The entrypoint
@@ -32,7 +32,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Request metadata is stored in SQLite for 90 days**: client, model, tokens, cost and timing,
   never prompts or answers. `REQUEST_LOG_RETENTION_DAYS` changes the period; the minimum is 31.
 - **Redis is limited to 512 MB** in Compose and drops the least used entries when it is full.
-- **Request bodies over 32 MB are refused** with 413, and model names over 200 characters with 422.
+- **Request bodies over 32 MB are refused** with 413, and model names over 200 characters with 400.
 - **A 400 from Google that says the API key is not valid disables that key**, as a 401 does.
 
 Not changed: `/metrics` still needs an admin token, and the names and labels of existing metrics are
