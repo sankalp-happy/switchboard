@@ -35,12 +35,12 @@ settings fallback exists for direct instantiation.
 | Field | Type | Set by |
 |---|---|---|
 | `response` | `ChatCompletionResponse` | the adapter |
-| `provider` | `str` | the adapter, hardcoded to its own name |
+| `provider` | `str` | the adapter, its own name |
 | `key_id` | `int` | the **router**, after the call returns |
 | `latency_ms` | `float` | the adapter, wall-clock around the HTTP call |
 | `rate_limit_headers` | `Dict[str, str]` | the adapter |
 
-`rate_limit_headers` is built identically in all three adapters: every response header whose
+`rate_limit_headers` is built by one helper in `providers/base.py`: every response header whose
 lowercased name starts with `x-ratelimit`, passed through verbatim for
 `core/key_manager.py` to parse.
 
@@ -67,16 +67,19 @@ Names are matched exactly and case-sensitively against `request.provider` or
 | Auth header | `Authorization: Bearer <key>` | `Authorization: Bearer <key>` | `x-api-key: <key>` |
 | Extra headers | — | — | `anthropic-version: 2023-06-01` |
 | Payload | request passed through | request passed through | rebuilt, see below |
-| Timeout | 30s | 30s | 30s |
+| Timeout | `TIMEOUT` in `providers/base.py`, shared by all three | | |
 | Settings fallback | `GROQ_API_KEY` | `GOOGLE_API_KEY` | `ANTHROPIC_API_KEY` |
 
 ### Groq and Google
 
-Both are thin. The payload is `request.model_dump(exclude_unset=True, exclude={"provider"})`
-— the vendor never sees SwitchBoard's routing field. The response maps field for field:
-`choices[].message.{role,content}`, `choices[].{index,finish_reason}`, and
-`usage.{prompt_tokens,completion_tokens,total_tokens}`, each with a defensive default so a
-partial response does not raise.
+Both are subclasses of `OpenAICompatProvider` (`providers/openai_compat.py`) and only supply
+a name, a URL and a key. The payload is
+`request.model_dump(exclude_unset=True, exclude={"provider"})`, so the vendor receives
+exactly the fields the caller sent and never sees SwitchBoard's routing field. Unsupported
+parameters are the vendor's to reject, and its error message is passed back to the caller.
+
+The response is passed through too, including fields SwitchBoard does not know. Only values
+a partial response may leave out (`id`, `created`, `usage`, a null `content`) are filled in.
 
 `response.raise_for_status()` is what turns an upstream error into the
 `httpx.HTTPStatusError` the router's failover loop is written around.
@@ -85,34 +88,56 @@ partial response does not raise.
 
 The only adapter that genuinely translates. `_build_payload`:
 
-- **Hoists the system message.** Anthropic takes `system` as a top-level string, not a
-  message role. The **first** message with `role == "system"` is pulled out into
-  `payload["system"]` and removed from `messages`; any subsequent system messages are left
-  in the array as-is.
-- **Hardcodes `max_tokens: 1024`.** The Anthropic API requires the field, and
-  `ChatCompletionRequest` has no equivalent to source it from. This is a real behavioural
-  difference: long completions are truncated at 1024 tokens on Anthropic and not on the
-  other two.
-- Passes `temperature` through when it is not `None`.
+| OpenAI | Anthropic |
+|---|---|
+| `system` and `developer` messages, anywhere | top-level `system`, in order |
+| `assistant` message with `tool_calls` | `tool_use` blocks |
+| `tool` messages | `tool_result` blocks, consecutive ones in a single `user` message |
+| `image_url` parts | `image` blocks, `base64` for data URLs and `url` otherwise (`detail` is ignored) |
+| `tools[].function.parameters` | `tools[].input_schema` |
+| `tool_choice`: `auto`, `none`, `required`, a function | `auto`, `none`, `any`, `tool` |
+| `parallel_tool_calls: false` | `tool_choice.disable_parallel_tool_use: true` |
+| `max_completion_tokens`, `max_tokens` | `max_tokens`, or 8192 when neither is set |
+| `stop` | `stop_sequences` |
+| `user` | `metadata.user_id` |
+| `reasoning_effort` | `output_config.effort` |
+| `response_format` with a `json_schema` | `output_config.format` |
+| `temperature`, `top_p` | the same, only when the caller sets them |
 
-Response mapping is also asymmetric:
+Any other parameter raises `UnsupportedParameterError`, which the gateway returns as a 400,
+unless its value asks for nothing (`n: 1`, `frequency_penalty: 0` and so on). So do content
+parts and tool types with no equivalent. Descriptive message fields such as `name` are
+ignored.
+
+The model has the last word on some parameters: Claude 4.7 and later reject `temperature`
+below 1, and several current models reject a forced `tool_choice`. Those errors come back
+with Anthropic's own message.
+
+Response mapping:
 
 | Anthropic | Unified |
 |---|---|
-| `content[0].text` | `choices[0].message.content` |
-| `stop_reason` | `choices[0].finish_reason` |
-| `usage.input_tokens` | `usage.prompt_tokens` |
+| every `text` block, joined | `choices[0].message.content` |
+| `tool_use` blocks | `choices[0].message.tool_calls` |
+| `stop_reason`: `end_turn`, `stop_sequence` | `finish_reason`: `stop` |
+| `max_tokens`, `model_context_window_exceeded` | `length` |
+| `tool_use` | `tool_calls` |
+| `refusal` | `content_filter` |
+| `usage.input_tokens` plus both cache token counts | `usage.prompt_tokens` |
 | `usage.output_tokens` | `usage.completion_tokens` |
-| sum of the two | `usage.total_tokens` (Anthropic sends no total) |
 
-Only the **first** content block is read. Anthropic responses with multiple blocks lose
-everything after the first. `created` is set from local wall-clock time, because Anthropic
-does not return a creation timestamp.
+**What is lost:** `thinking` blocks are not returned. A caller therefore cannot send them
+back with its tool results, and Claude loses that reasoning between tool calls. `created` is
+set from local wall-clock time, because Anthropic does not return a creation timestamp.
+
+The adapter sends `anthropic-version: 2023-06-01`. The newer `2026-10-21` rejects
+`temperature` and `top_p` on every model, including older ones that still accept them.
 
 ## Adding a provider
 
-1. **Write the adapter.** New file in `providers/`, subclassing `LLMProvider`. Implement all
-   three abstract methods. In `generate`: time the call, `raise_for_status()`, map the
+1. **Write the adapter.** For an OpenAI-compatible vendor, subclass `OpenAICompatProvider`
+   as `providers/groq_provider.py` does. Otherwise subclass `LLMProvider` and implement its
+   abstract methods. In `generate`: time the call, `raise_for_status()`, map the
    response into `ChatCompletionResponse`, collect `x-ratelimit*` headers, and return a
    `ProviderResult` with `provider` set to your registry name and `latency_ms` filled in.
 2. **Register it.** Add it to the dict at `routing/router.py:34`. The name you use there is
@@ -122,8 +147,8 @@ does not return a creation timestamp.
    `environment:` block.
 4. **Do not** add a seeding path unless you mean it. Only Groq is auto-seeded from the
    environment (`seed_from_env`); everything else is added through `POST /admin/keys`.
-5. **Test it.** Follow `tests/test_provider_routing.py`, which patches the adapter class in
-   the registry rather than making real HTTP calls. Cover at minimum: successful mapping,
+5. **Test it.** Follow `tests/test_chat_parameters.py`, which runs the real adapter against
+   a mocked transport. Cover at minimum: successful mapping,
    the 429 failover path, and the 401 disable path.
 
 Things that need no change: key storage, encryption, rate-limit parsing, metrics, and the
@@ -133,5 +158,5 @@ admin API all key off the provider string and work for any name you register.
 
 Follow the Anthropic adapter's shape: keep the translation entirely inside the adapter, in a
 `_build_payload` helper, so the unified schema stays vendor-neutral. Where the translation
-is lossy — a hardcoded `max_tokens`, a dropped content block — say so in a comment, because
+is lossy, such as dropped thinking blocks, say so in a comment, because
 that difference will surface as a support question later.

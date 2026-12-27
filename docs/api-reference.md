@@ -34,10 +34,18 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 | Field | Type | Default | Notes |
 |---|---|---|---|
 | `model` | `str` | required | Passed through to the provider verbatim |
-| `messages` | `List[ChatMessage]` | required | Each `{role: str, content: str}` |
-| `temperature` | `float?` | `0.7` | |
+| `messages` | `List[ChatMessage]` | required | `role`, `content` (string, list of content parts, or null), `tool_calls`, `tool_call_id` |
+| `temperature` | `float?` | unset | Unset means the provider's default. Current Claude models reject values below 1 |
+| `max_tokens`, `max_completion_tokens` | `int?` | unset | Anthropic requires a limit, so it gets 8192 when both are unset |
+| `tools`, `tool_choice`, `parallel_tool_calls` | | unset | OpenAI shape for every provider |
+| `n` | `int?` | unset | 1 to 128. Groq and Anthropic accept only 1 |
 | `stream` | `bool?` | `false` | `true` is **rejected** with 400, see below |
 | `provider` | `str?` | `null` | `groq`, `google`, or `anthropic`. Falls back to `SWITCHBOARD_PROVIDER` |
+| anything else | | | Kept and passed to the adapter. Never silently dropped |
+
+Groq and Google receive every field as sent and reject what they do not support. Anthropic
+requests are translated, and a field without an equivalent is rejected with 400. See
+[providers.md](providers.md#anthropic).
 
 `provider` is stripped from the payload before it is forwarded upstream
 (`model_dump(exclude={"provider"})`), so it never leaks to the vendor.
@@ -57,6 +65,9 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 }
 ```
 
+When the model calls tools, `message.tool_calls` is present, `content` may be `null`, and
+`finish_reason` is `tool_calls`. Extra fields a provider returns are passed through.
+
 ### Response headers
 
 | Header | Set on hit | Set on miss | Meaning |
@@ -68,18 +79,29 @@ OpenAI-compatible chat completion. Accepts either a client or an admin token.
 
 `X-Provider` and `X-Latency-Ms` are absent on a cache hit because no provider was called.
 `X-Semantic-Similarity` is omitted on a miss when no comparison happened at all — an empty
-prompt, or the cache disabled because `GOOGLE_API_KEY` is unset.
+prompt, a request that uses tools or content parts, or the cache disabled because
+`GOOGLE_API_KEY` is unset.
 
 ### Status codes
 
 | Code | When |
 |---|---|
 | 200 | Success, from cache or provider |
-| 400 | `stream: true` |
+| 400 | `stream: true`, or a parameter the Anthropic adapter cannot translate |
+| other 4xx | The provider rejected the request. Its status and error message are passed on |
 | 401 | Missing or malformed `Authorization` header |
 | 403 | Well-formed token that is not in `CLIENT_TOKENS` union `ADMIN_TOKENS` |
 | 422 | Body fails Pydantic validation |
 | 502 | Provider call failed, or every key for the provider is exhausted |
+
+### Error shape
+
+Rejected parameters and provider 4xx responses use the OpenAI error shape:
+
+```json
+{"error": {"message": "Parameter 'seed' is not supported for provider 'anthropic'.",
+           "type": "unsupported_parameter", "param": "seed"}}
+```
 
 ### The streaming rejection
 

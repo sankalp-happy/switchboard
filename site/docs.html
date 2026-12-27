@@ -381,9 +381,12 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
           <thead><tr><th scope="col">Field</th><th scope="col">Type</th><th scope="col">Default</th><th scope="col">Notes</th></tr></thead>
           <tbody>
             <tr><td><code>model</code></td><td>string</td><td>none</td><td>Required. Passed through to the provider verbatim.</td></tr>
-            <tr><td><code>messages</code></td><td>array</td><td>none</td><td>Required. Each item is <code>{role, content}</code>.</td></tr>
-            <tr><td><code>temperature</code></td><td>float</td><td><code>0.7</code></td><td>Also part of the cache key.</td></tr>
+            <tr><td><code>messages</code></td><td>array</td><td>none</td><td>Required. Text, content parts, <code>tool_calls</code> and <code>tool</code> results are all accepted.</td></tr>
+            <tr><td><code>temperature</code></td><td>float</td><td>provider's own</td><td>Current Claude models reject values below 1.</td></tr>
+            <tr><td><code>tools</code>, <code>tool_choice</code></td><td>array, string or object</td><td>none</td><td>Tool calls come back in <code>message.tool_calls</code>. Requests that use tools bypass the cache.</td></tr>
+            <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value.</td></tr>
             <tr><td><code>provider</code></td><td>string</td><td><code>SWITCHBOARD_PROVIDER</code></td><td><code>groq</code>, <code>google</code> or <code>anthropic</code>.</td></tr>
+            <tr><td>anything else</td><td></td><td></td><td>Forwarded to Groq and Google. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
             <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> is rejected with HTTP 400. See <a href="#limits">Limitations</a>.</td></tr>
           </tbody>
         </table>
@@ -766,10 +769,10 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h3 id="lifecycle">Request lifecycle</h3>
       <ol class="plain">
         <li><b>Validation.</b> The body is parsed into <span class="inline">ChatCompletionRequest</span>. Unknown providers are rejected before any network call.</li>
-        <li><b>Cache read.</b> Message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
+        <li><b>Cache read.</b> Requests with tools or content parts skip the cache. For the rest, message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
         <li><b>Hit.</b> At <span class="inline">≥ 0.90</span> the stored <span class="inline">ChatCompletionResponse</span> is returned with <span class="inline">X-Cache: HIT</span> and the similarity score. No provider is contacted. A failure anywhere in this path is logged as a warning and treated as a miss; the cache can never take the gateway down.</li>
         <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, loads every enabled key for it, and starts with the best-quota key.</li>
-        <li><b>Provider call.</b> The adapter posts over HTTPX with a 30-second timeout and maps the vendor's reply onto the unified schema. Anthropic requests are translated: the first system message becomes the top-level <span class="inline">system</span> field and <span class="inline">max_tokens</span> is set to 1024.</li>
+        <li><b>Provider call.</b> The adapter posts over HTTPX and maps the vendor's reply onto the unified schema. Anthropic requests are translated: system messages become the top-level <span class="inline">system</span> field, and tools, tool results and images are converted both ways.</li>
         <li><b>Bookkeeping.</b> <span class="inline">x-ratelimit-*</span> headers update the key's row, an absolute reset timestamp is computed from Groq-style durations such as <span class="inline">1m6s</span>, per-minute usage buckets increment, and the four provider metrics record the outcome.</li>
         <li><b>Cache write.</b> The response is stored with its embedding and the model, provider and parameters it was made with, for one hour. A write failure is logged and the response is still returned.</li>
       </ol>
@@ -822,6 +825,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
             <tr><td><code>tests/test_routing.py</code></td><td>Router failover and key selection.</td></tr>
             <tr><td><code>tests/test_semantic_cache.py</code></td><td>Embedding-based cache logic.</td></tr>
             <tr><td><code>tests/test_provider_routing.py</code></td><td>Provider selection via the request body.</td></tr>
+            <tr><td><code>tests/test_chat_parameters.py</code></td><td>Tools, content parts, parameter forwarding, Anthropic translation.</td></tr>
             <tr><td><code>tests/test_usage_tracking.py</code></td><td>Per-key usage buckets and aggregation.</td></tr>
             <tr><td><code>tests/test_token_exhaustion.py</code></td><td>Rate-limit exhaustion scenarios.</td></tr>
           </tbody>
@@ -856,6 +860,7 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 │   └── router.py               <span class="t-com"># Key-availability routing + failover</span>
 ├── providers/
 │   ├── base.py                 <span class="t-com"># Abstract LLMProvider interface</span>
+│   ├── openai_compat.py        <span class="t-com"># Shared by the next two</span>
 │   ├── groq_provider.py
 │   ├── google_provider.py
 │   └── anthropic_provider.py
@@ -918,10 +923,10 @@ response = client.chat.completions.<span class="t-fn">create</span>(
       <h3 id="limit-misc">Smaller things</h3>
       <ul>
         <li><span class="inline">switchboard_active_keys</span> is set once at startup and does not track keys added later.</li>
-        <li>Anthropic requests are capped at <span class="inline">max_tokens: 1024</span>, hardcoded in the adapter.</li>
+        <li>Claude's thinking is not returned, so it cannot be sent back between tool calls.</li>
         <li><span class="inline">get_cost_per_token</span> exists on the provider interface but returns rough estimates for Groq and zeros elsewhere; nothing consumes it yet.</li>
         <li>The cache key prefix is still <span class="inline">nexus:cache:</span>, a leftover from an earlier name.</li>
-        <li>Provider requests use a fixed 30-second HTTPX timeout that is not configurable.</li>
+        <li>Provider requests use a fixed HTTPX timeout, 30 seconds to connect and 120 seconds without receiving data, that is not configurable.</li>
       </ul>
 
       <h3 id="license">License &amp; contributing</h3>

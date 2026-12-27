@@ -24,7 +24,9 @@ mode is silent: a caller receives a plausible answer to a question they did not 
 `get_cached_response(request)` returns a tuple `(response_or_None, highest_similarity)`.
 
 1. Join every non-empty `message.content` with spaces into one string. If the result is
-   empty, return `(None, -1.0)` — nothing to embed.
+   empty, return `(None, -1.0)` — nothing to embed. Requests that involve tools, or whose
+   content is anything but a plain string, count as empty here and bypass the cache on both
+   the read and the write path.
 2. Embed it. If embedding fails or is disabled, return `(None, -1.0)`.
 3. `KEYS nexus:cache:*` to list every entry.
 4. `GET` each key and parse the JSON. Skip the entry unless its `scope` equals the

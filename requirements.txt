@@ -12,9 +12,8 @@ uvicorn==0.52.4
 
 # --- HTTP client -------------------------------------------------------------
 # Every provider adapter talks to its upstream over httpx directly. There is no
-# vendor SDK dependency here on purpose: providers/groq_provider.py and
-# providers/google_provider.py both use the vendors' OpenAI-compatible REST
-# endpoints, and providers/anthropic_provider.py translates to /v1/messages.
+# vendor SDK dependency here on purpose: providers/openai_compat.py
+# covers the vendors with OpenAI-compatible REST endpoints (Groq and Google), and providers/anthropic_provider.py translates to /v1/messages.
 httpx==0.28.1
 
 # --- Cache -------------------------------------------------------------------
