@@ -34,8 +34,10 @@ callers migrated, and the old one removed without a coordinated cutover. The
 new set takes effect on the next restart.
 """
 
+import hashlib
 import logging
 import secrets
+from dataclasses import dataclass
 from typing import Optional
 
 from fastapi import Header, HTTPException
@@ -43,6 +45,19 @@ from fastapi import Header, HTTPException
 from core.config import settings
 
 logger = logging.getLogger("switchboard.auth")
+
+
+@dataclass(frozen=True)
+class Caller:
+    """Who is calling. `id` is stable and safe to log; it never contains the token."""
+    id: str
+    name: str
+    client_key_id: Optional[int] = None  # set for tokens created through /admin/clients
+    rpm_limit: Optional[int] = None      # None = unlimited, here and below
+    tpm_limit: Optional[int] = None
+    budget_usd: Optional[float] = None
+    budget_period: str = "month"         # 'day' or 'month', UTC
+    allowed_models: tuple[str, ...] = () # empty = all
 
 
 def _parse_tokens(raw: str) -> frozenset:
@@ -122,7 +137,7 @@ def _token_matches(provided: str, allowed: frozenset) -> bool:
     return matched
 
 
-def _authorize(authorization: Optional[str], allowed: frozenset, scope: str) -> None:
+def _authorize(authorization: Optional[str], allowed: frozenset, scope: str) -> str:
     token = _extract_bearer(authorization)
     if token is None:
         raise HTTPException(
@@ -134,6 +149,7 @@ def _authorize(authorization: Optional[str], allowed: frozenset, scope: str) -> 
     if not _token_matches(token, allowed):
         logger.warning("Rejected a request with an invalid %s token.", scope)
         raise HTTPException(status_code=403, detail="Invalid credentials")
+    return token
 
 
 async def require_admin(authorization: Optional[str] = Header(None)) -> None:
@@ -141,6 +157,9 @@ async def require_admin(authorization: Optional[str] = Header(None)) -> None:
     _authorize(authorization, ADMIN_TOKENS, "admin")
 
 
-async def require_client(authorization: Optional[str] = Header(None)) -> None:
+async def require_client(authorization: Optional[str] = Header(None)) -> Caller:
     """Guard for /v1/*. Admin tokens are accepted here too (superset)."""
-    _authorize(authorization, CLIENT_TOKENS | ADMIN_TOKENS, "client")
+    token = _authorize(authorization, CLIENT_TOKENS | ADMIN_TOKENS, "client")
+    digest = hashlib.sha256(token.encode()).hexdigest()[:12]
+    kind = "admin" if _token_matches(token, ADMIN_TOKENS) else "env"
+    return Caller(id=f"{kind}:{digest}", name=f"{kind}-{digest[:4]}")

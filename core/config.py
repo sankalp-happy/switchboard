@@ -1,4 +1,4 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -31,9 +31,21 @@ class Settings(BaseSettings):
     ADMIN_TOKENS: str = ""      # guards /admin/* and the OpenAPI docs routes
     CLIENT_TOKENS: str = ""     # guards /v1/*; admin tokens work here too
 
-    class Config:
-        env_file = ".env"
-        extra = "allow"
+    # Response cache
+    CACHE_TTL_SECONDS: int = 3600
+    CACHE_SIMILARITY_THRESHOLD: float = 0.9
+
+    # A provider that fails this many times in a row is skipped for the cooldown,
+    # as long as the route has another target.
+    BREAKER_FAILURES: int = 5
+    BREAKER_COOLDOWN_SECONDS: float = 30.0
+
+    # Request log. Monthly budgets are summed from it, so keep at least 31 days.
+    REQUEST_LOG_RETENTION_DAYS: int = 90
+
+    LOG_FORMAT: str = "text"    # or "json"
+
+    model_config = SettingsConfigDict(env_file=".env", extra="allow")
 
 
 settings = Settings()

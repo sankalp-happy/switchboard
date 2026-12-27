@@ -52,6 +52,68 @@ CREATE TABLE IF NOT EXISTS key_usage_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_usage_bucket_minute
     ON key_usage_buckets(bucket_minute);
+
+-- Tokens handed to API callers. Only a hash is stored; the token is shown once.
+CREATE TABLE IF NOT EXISTS client_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    rpm_limit INTEGER,                      -- NULL = unlimited, here and below
+    tpm_limit INTEGER,
+    budget_usd REAL,
+    budget_period TEXT NOT NULL DEFAULT 'month',  -- 'day' or 'month', UTC
+    allowed_models TEXT NOT NULL DEFAULT '[]',    -- JSON list; empty = all
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+-- An alias clients use as `model`, and the providers/models that can serve it.
+CREATE TABLE IF NOT EXISTS model_routes (
+    alias TEXT PRIMARY KEY,
+    strategy TEXT NOT NULL DEFAULT 'priority',    -- 'priority' or 'weighted'
+    targets TEXT NOT NULL,                        -- JSON [{provider, model, weight}]
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_prices (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_per_mtok REAL NOT NULL,                 -- USD per million tokens
+    output_per_mtok REAL NOT NULL,
+    PRIMARY KEY (provider, model)
+);
+
+-- One row per request. Never holds prompt or response text.
+CREATE TABLE IF NOT EXISTS request_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,                     -- UTC, 2026-01-31T12:00:00.000Z
+    request_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    caller_id TEXT NOT NULL,
+    caller_name TEXT NOT NULL,
+    client_key_id INTEGER,
+    model TEXT NOT NULL,                          -- as the caller asked for it
+    provider TEXT,                                -- who answered, and with what
+    provider_model TEXT,
+    key_id INTEGER,
+    status TEXT NOT NULL,                         -- success | error | cancelled | rejected
+    http_status INTEGER NOT NULL,
+    stream INTEGER NOT NULL,
+    cache TEXT NOT NULL,                          -- HIT | MISS | BYPASS
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,                                -- NULL = no price known
+    saved_usd REAL,                               -- what a cache hit would have cost
+    latency_ms REAL NOT NULL,
+    ttft_ms REAL,                                 -- streams: time to first chunk
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_request_log_client ON request_log(client_key_id, created_at);
 """
 
 # ---------------------------------------------------------------------------

@@ -64,3 +64,39 @@ class ProviderResult(BaseModel):
     key_id: int = 0
     latency_ms: float = 0.0
     rate_limit_headers: Dict[str, str] = {}
+
+
+class RouteTrace(BaseModel):
+    """
+    What happened to one request while it was routed. The router fills it in as it goes, so
+    it is accurate even when the request fails or the client leaves mid-stream.
+    """
+    provider: Optional[str] = None
+    provider_model: Optional[str] = None
+    key_id: Optional[int] = None
+    attempts: int = 0  # upstream calls made, across keys and providers
+    usage: Dict[str, Any] = {}
+
+
+class RequestRecord(BaseModel):
+    """One row of the request_log table. See core/database.py for the columns."""
+    created_at: str
+    request_id: str
+    endpoint: str
+    caller_id: str
+    caller_name: str
+    client_key_id: Optional[int] = None
+    model: str
+    provider: Optional[str] = None
+    provider_model: Optional[str] = None
+    key_id: Optional[int] = None
+    status: str
+    http_status: int
+    stream: bool
+    cache: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    latency_ms: float
+    ttft_ms: Optional[float] = None
+    attempts: int = 0
+    error: Optional[str] = None

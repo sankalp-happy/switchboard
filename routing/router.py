@@ -16,7 +16,7 @@ from typing import AsyncIterator, Callable
 import anyio
 import httpx
 
-from core.schemas import ChatCompletionRequest, ProviderResult
+from core.schemas import ChatCompletionRequest, ProviderResult, RouteTrace
 from core.key_manager import key_manager
 from core.database import list_custom_providers, record_usage
 from core.config import settings
@@ -57,19 +57,30 @@ class Router:
         valid = ", ".join(sorted([*BUILT_IN_PROVIDERS, *custom]))
         raise ValueError(f"Unknown provider '{name}'. Valid providers: {valid}")
 
-    async def route_request(self, request: ChatCompletionRequest) -> ProviderResult:
+    async def prepare(self, request: ChatCompletionRequest) -> None:
+        """Fill in what the caller left out, so equal requests look equal from here on."""
+        request.provider = request.provider or self.provider_name
+
+    async def route_request(
+        self, request: ChatCompletionRequest, trace: RouteTrace | None = None
+    ) -> ProviderResult:
         """
         Try available keys in order of remaining quota.
         Retry with the next key on 429 or rate-limit exhaustion.
         """
+        trace = trace if trace is not None else RouteTrace()
         provider_name, adapter, keys = await self._select_keys(request)
         last_error = None
 
         for attempt, (api_key, key_id) in enumerate(keys):
             provider = self._provider(adapter, api_key, key_id, attempt)
+            trace.provider, trace.provider_model = provider_name, request.model
+            trace.key_id = key_id
+            trace.attempts += 1
             try:
                 result = await provider.generate(request)
                 result.key_id = key_id
+                trace.usage = result.response.usage.model_dump()
 
                 # Update rate limits from response headers
                 await key_manager.update_rate_limits(key_id, result.rate_limit_headers)
@@ -84,7 +95,9 @@ class Router:
 
         raise self._exhausted(provider_name, keys, last_error)
 
-    async def stream_request(self, request: ChatCompletionRequest) -> AsyncIterator[dict]:
+    async def stream_request(
+        self, request: ChatCompletionRequest, trace: RouteTrace | None = None
+    ) -> AsyncIterator[dict]:
         """
         Like route_request, but yields OpenAI chunks as the provider produces them.
 
@@ -92,12 +105,16 @@ class Router:
         part of an answer, so any failure is raised, including a stream that just stops
         without a finish reason. Closing this generator closes the upstream request.
         """
+        trace = trace if trace is not None else RouteTrace()
         provider_name, adapter, keys = await self._select_keys(request)
         wants_usage = (request.stream_options or {}).get("include_usage")
         last_error = None
 
         for attempt, (api_key, key_id) in enumerate(keys):
             provider = self._provider(adapter, api_key, key_id, attempt)
+            trace.provider, trace.provider_model = provider_name, request.model
+            trace.key_id = key_id
+            trace.attempts += 1
             start = time.time()
             started = False
             usage: dict = {}
@@ -106,7 +123,7 @@ class Router:
             try:
                 async with aclosing(provider.stream(request)) as chunks:
                     async for chunk in chunks:
-                        usage = chunk.pop("usage", None) or usage
+                        usage = trace.usage = chunk.pop("usage", None) or usage
                         if not chunk.get("choices"):
                             continue
                         for choice in chunk["choices"]:

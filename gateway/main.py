@@ -1,27 +1,22 @@
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import Depends, FastAPI
+from fastapi.responses import HTMLResponse
 from fastapi.openapi.utils import get_openapi
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
 import asyncio
-import json
 import logging
-
-import httpx
 
 from prometheus_fastapi_instrumentator import Instrumentator
 
-from core.schemas import ChatCompletionRequest, ChatCompletionResponse
 from core.config import settings
 from core.database import init_db, cleanup_old_buckets
 from core.key_manager import key_manager
-from core.metrics import CACHE_HITS, CACHE_MISSES, ACTIVE_KEYS
-from providers.base import UnsupportedParameterError
-from routing.router import Router
-from cache.redis_client import RedisCache
+from core.metrics import ACTIVE_KEYS
+from gateway import admin_analytics, admin_cache, admin_clients, admin_routing, messages, models
 from gateway.admin import admin_router
-from gateway.auth import require_admin, require_client
+from gateway.auth import require_admin
+from gateway.completions import cache, completions_router, router
+from gateway.errors import GatewayError
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -152,8 +147,14 @@ app = FastAPI(
 # CORSMiddleware back with an explicit origin list. Never a wildcard, and never
 # a wildcard together with credentials.
 
-# Mount admin API
 app.include_router(admin_router)
+for module in (admin_clients, admin_routing, admin_cache, admin_analytics, messages, models):
+    app.include_router(module.router)
+
+
+@app.exception_handler(GatewayError)
+async def _gateway_error(_request, error: GatewayError):
+    return error.response()
 
 
 # ---- OpenAPI docs -------------------------------------------------------
@@ -248,169 +249,7 @@ Instrumentator().instrument(app).expose(
     app, endpoint="/metrics", dependencies=[Depends(require_admin)]
 )
 
-router = Router()
-cache = RedisCache()
-
-
-def _error_response(status_code: int, error: dict) -> JSONResponse:
-    """The OpenAI error shape. Clients read error.message / error.type / error.param."""
-    return JSONResponse(status_code=status_code, content={"error": error})
-
-
-def _upstream_rejection(response: httpx.Response) -> JSONResponse:
-    """
-    Pass on a provider's 4xx with its own message. Parameters are forwarded without
-    checking them, so this is how a caller learns that the provider refused one.
-    """
-    try:
-        body = response.json()
-    except ValueError:
-        body = None
-    if isinstance(body, list) and body:  # Google wraps some errors in a list
-        body = body[0]
-    error = body.get("error") if isinstance(body, dict) else None
-    if not isinstance(error, dict):
-        error = {"message": response.text[:500] or f"Provider returned {response.status_code}"}
-    return _error_response(response.status_code, {"type": "upstream_error", **error})
-
-
-def _sse(data: dict) -> str:
-    return f"data: {json.dumps(data)}\n\n"
-
-
-async def _stream_body(first: dict, chunks: AsyncIterator[dict]):
-    """
-    A failure after the first chunk can no longer change the HTTP status, so it becomes an
-    `error` event, which OpenAI clients raise. It is never followed by [DONE]: a reply that
-    was cut off must not look like one that finished.
-    """
-    try:
-        yield _sse(first)
-        async for chunk in chunks:
-            yield _sse(chunk)
-        yield "data: [DONE]\n\n"
-    except Exception as e:
-        logger.error(f"Provider stream failed after it started: {e!r}")
-        message = f"The provider's stream failed before it finished: {str(e) or repr(e)}"
-        yield _sse({"error": {"message": message, "type": "upstream_error"}})
-
-
-class _ChunkStream(StreamingResponse):
-    """
-    Closes `chunks`, and with it the upstream request, however the response ends. Starlette
-    does not close its iterator when the client disconnects.
-    """
-    def __init__(self, first: dict, chunks, provider: str):
-        super().__init__(
-            _stream_body(first, chunks),
-            media_type="text/event-stream",
-            headers={
-                "X-Cache": "MISS",
-                "X-Provider": provider,
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",  # stops nginx holding chunks back
-            },
-        )
-        self.chunks = chunks
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            await self.chunks.aclose()
-
-
-async def _first_chunk(chunks, http_request: Request) -> dict | None:
-    """
-    Wait for the first chunk, trying other keys as needed. Returns None, with the upstream
-    request closed, if the client disconnects first; nothing else notices that, because
-    the response has not started.
-    """
-    async def client_gone():
-        while (await http_request.receive())["type"] != "http.disconnect":
-            pass
-
-    opening = asyncio.ensure_future(anext(chunks))
-    gone = asyncio.create_task(client_gone())
-    try:
-        await asyncio.wait({opening, gone}, return_when=asyncio.FIRST_COMPLETED)
-        return opening.result() if opening.done() else None
-    finally:
-        gone.cancel()
-        if not opening.done():
-            opening.cancel()
-            await asyncio.wait({opening})
-
-
-# exclude_unset: callers append the returned message to their next request, and some
-# providers reject keys that are null only because we declared them.
-@app.post("/v1/chat/completions", response_model=ChatCompletionResponse,
-          response_model_exclude_unset=True,
-          dependencies=[Depends(require_client)])
-async def chat_completions(
-    request: ChatCompletionRequest, response: Response, http_request: Request
-):
-    # require_client has already run: the caller holds a CLIENT_TOKENS entry
-    # (or an ADMIN_TOKENS one, which is a superset). Unauthenticated callers
-    # never reach this body, so provider quota can no longer be spent by
-    # anyone who can route to the port.
-    logger.info(f"Received request for model: {request.model}")
-
-    # Resolve the default now, so that omitting `provider` and naming the default
-    # explicitly are the same request to the cache.
-    request.provider = request.provider or router.provider_name
-
-    # 1. Check Cache. Streams bypass it.
-    highest_similarity = -1.0
-    try:
-        cached_response = None
-        if not request.stream:
-            cached_response, highest_similarity = await cache.get_cached_response(request)
-        if cached_response:
-            logger.info("Cache hit!")
-            CACHE_HITS.inc()
-            response.headers["X-Cache"] = "HIT"
-            response.headers["X-Semantic-Similarity"] = f"{highest_similarity:.4f}"
-            return cached_response
-    except Exception as e:
-        logger.warning(f"Failed to fetch from cache: {str(e)}")
-
-    CACHE_MISSES.inc()
-
-    # 2. Route Request to Provider (with automatic key rotation)
-    try:
-        logger.info("Cache miss. Routing request to provider.")
-        if request.stream:
-            chunks = router.stream_request(request)
-            first = await _first_chunk(chunks, http_request)
-            if first is None:
-                return Response(status_code=499)  # client closed request; nobody reads this
-            return _ChunkStream(first, chunks, request.provider)
-
-        provider_result = await router.route_request(request)
-
-        # 3. Store in Cache
-        try:
-            await cache.set_cached_response(request, provider_result.response)
-        except Exception as e:
-            logger.warning(f"Failed to write to cache: {str(e)}")
-
-        response.headers["X-Cache"] = "MISS"
-        response.headers["X-Provider"] = provider_result.provider
-        response.headers["X-Latency-Ms"] = f"{provider_result.latency_ms:.1f}"
-        if highest_similarity > -1.0:
-            response.headers["X-Semantic-Similarity"] = f"{highest_similarity:.4f}"
-        return provider_result.response
-    except UnsupportedParameterError as e:
-        return _error_response(
-            400, {"message": str(e), "type": "unsupported_parameter", "param": e.param}
-        )
-    except httpx.HTTPStatusError as e:
-        # The router only lets a 4xx through that every key would get.
-        return _upstream_rejection(e.response)
-    except Exception as e:
-        logger.error(f"Provider request failed: {str(e)}")
-        raise HTTPException(status_code=502, detail=f"Bad Gateway: {str(e)}")
+app.include_router(completions_router)
 
 
 @app.get("/health")
