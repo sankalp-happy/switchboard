@@ -33,11 +33,11 @@ One row per provider API key. This is the only table holding a secret.
 | Column | Type | Default | Notes |
 |---|---|---|---|
 | `id` | INTEGER PK AUTOINCREMENT | | Referred to as `key_id` everywhere else, and used as the `key_label` metric label |
-| `provider` | TEXT NOT NULL | | Lowercased on insert. Not constrained to the registry — an unroutable value is accepted |
+| `provider` | TEXT NOT NULL | | Lowercased on insert. The admin API rejects unknown names; the column itself has no constraint |
 | `api_key_encrypted` | TEXT NOT NULL | | Fernet token. Never leaves the process; deleted from every API response |
 | `label` | TEXT NOT NULL | `''` | Human name. `env-default` marks a key seeded from `GROQ_API_KEY` |
 | `is_enabled` | INTEGER NOT NULL | `1` | 0 excludes the key from every selection query. Set to 0 automatically on a 401 |
-| `rate_limit_remaining_tokens` | INTEGER | `NULL` | `NULL` means "never used or reset" and is treated as **unlimited** |
+| `rate_limit_remaining_tokens` | INTEGER | `NULL` | `NULL` means "never used, reset, or the vendor sends no quota headers" and is treated as **unlimited** |
 | `rate_limit_remaining_requests` | INTEGER | `NULL` | Tracked but not used for selection |
 | `rate_limit_reset_tokens` | TEXT | `NULL` | Raw vendor duration string, e.g. `"1m6s"` |
 | `rate_limit_reset_requests` | TEXT | `NULL` | Same |
@@ -119,7 +119,8 @@ ON CONFLICT(key_id, bucket_minute) DO UPDATE SET
     total_tokens  = total_tokens + excluded.total_tokens
 ```
 
-Called by the router after a successful provider call, inside its own try/except so a
+Called by the router after a successful provider call, and after a stream that broke or was
+cancelled once it had started. It has its own try/except so a
 failure here cannot fail an otherwise-successful request.
 
 ### `get_usage_stats(minutes)`

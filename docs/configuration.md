@@ -28,8 +28,8 @@ default.
 | `ADMIN_TOKENS` | `str` | `""` | **Yes** | Comma-separated. Guards `/admin/*`, `/openapi.json`, `/metrics`; also valid on `/v1/*`. Empty means the gateway **refuses to start** |
 | `CLIENT_TOKENS` | `str` | `""` | **Yes** | Comma-separated. Guards `/v1/*` only. Empty means the gateway **refuses to start** |
 | `GROQ_API_KEY` | `str` | `""` | No | Seeded into the database at startup if set and no `groq` keys exist yet |
-| `GOOGLE_API_KEY` | `str` | `""` | No | Used for embeddings. Unset disables the semantic cache entirely — requests are still served |
-| `ANTHROPIC_API_KEY` | `str` | `""` | No | Fallback key for the Anthropic adapter when no database key is supplied |
+| `GOOGLE_API_KEY` | `str` | `""` | No | Used for the cache's embeddings only. Unset disables the semantic cache entirely — requests are still served. To send completions to Google, add a key through the admin API |
+| `ANTHROPIC_API_KEY` | `str` | `""` | No | **Has no effect on requests.** The router only uses keys stored in the database, and only `GROQ_API_KEY` is seeded into it. Add Anthropic keys through the admin API |
 | `SWITCHBOARD_PROVIDER` | `str` | `"groq"` | No | Default provider when a request omits `provider`. `groq`, `google`, `anthropic`, or a custom provider; an unknown name is logged at startup and fails each request that relies on it |
 | `REDIS_URL` | `str` | `redis://localhost:6379/0` | No | Compose overrides this to `redis://:${REDIS_PASSWORD}@redis:6379/0` |
 | `SQLITE_DB_PATH` | `str` | `data/switchboard.db` | No | Compose sets `/app/data/switchboard.db`, which is the mount point of the named volume. Parent directories are created on first connect |
@@ -41,15 +41,15 @@ default.
 Two settings are validated before any request is served, so a bad value is a startup
 failure rather than a runtime surprise:
 
-- `ADMIN_TOKENS` and `CLIENT_TOKENS` — `gateway/auth.py:96` calls `validate_auth_config()`
+- `ADMIN_TOKENS` and `CLIENT_TOKENS` — `gateway/auth.py` calls `validate_auth_config()`
   at module import. See [auth.md](auth.md).
 
 An unknown `SWITCHBOARD_PROVIDER` is only logged at startup, because it may name a custom
 provider that can be added once the gateway is running.
 
 `ENCRYPTION_KEY` is checked lazily, on the first encrypt or decrypt.
-A gateway with no keys in its database will start fine without it and fail on the first
-`POST /admin/keys`.
+Without it, a gateway with an empty database starts fine and fails on the first
+`POST /admin/keys`, unless `GROQ_API_KEY` is set: seeding that key fails the startup.
 
 ## Compose-level variables
 
@@ -69,14 +69,14 @@ These are consumed by `docker-compose.yml` and never appear in `Settings`.
 
 Redis has no host port mapping by design — see [deployment.md](deployment.md).
 
-`setup.sh` writes all of these into `.env`, remapping any host port that is already in use
+`setup.sh` writes the two passwords and the four ports into `.env`, remapping any host port that is already in use
 and persisting the choice so your URLs stay stable across runs.
 
 ## Files, not variables
 
 | Path | Written by | Purpose |
 |---|---|---|
-| `.env` | `setup.sh` | Everything above. Never committed; excluded from the image by `.dockerignore` |
+| `.env` | `setup.sh` | The settings and secrets above. Never committed; excluded from the image by `.dockerignore` |
 | `prometheus/scrape_token` | `setup.sh`, mode 600 | The first `ADMIN_TOKENS` entry. Prometheus cannot expand environment variables in its config, so the credential must be a file |
 | `VERSION` | manually | Single source of truth for the release number |
 
@@ -89,13 +89,13 @@ Not configurable. Change requires a code edit.
 
 | Constant | Value | Defined at | Meaning |
 |---|---|---|---|
-| `RedisCache.ttl` | `3600` | `cache/redis_client.py:19` | Cache entry lifetime, seconds |
-| `RedisCache.similarity_threshold` | `0.9` | `cache/redis_client.py:32` | Minimum cosine similarity to count as a hit |
-| `RedisCache.embedding_model` | `gemini-embedding-001` | `cache/redis_client.py:30` | Embedding model |
-| `KeyManager.MIN_TOKENS_THRESHOLD` | `100` | `core/key_manager.py:108` | Below this remaining-token count a key is treated as exhausted |
-| `SWEEPER_INTERVAL_SECONDS` | `5` | `gateway/main.py:96` | Rate-limit sweeper period |
-| `USAGE_CLEANUP_INTERVAL_SECONDS` | `600` | `gateway/main.py:111` | Usage bucket cleanup period |
-| usage bucket retention | 25 hours | `core/database.py:197` | How long minute buckets are kept |
+| `RedisCache.ttl` | `3600` | `cache/redis_client.py` | Cache entry lifetime, seconds |
+| `RedisCache.similarity_threshold` | `0.9` | `cache/redis_client.py` | Minimum cosine similarity to count as a hit |
+| `RedisCache.embedding_model` | `gemini-embedding-001` | `cache/redis_client.py` | Embedding model |
+| `KeyManager.MIN_TOKENS_THRESHOLD` | `100` | `core/key_manager.py` | At or below this remaining-token count a key is treated as exhausted |
+| `SWEEPER_INTERVAL_SECONDS` | `5` | `gateway/main.py` | Rate-limit sweeper period |
+| `USAGE_CLEANUP_INTERVAL_SECONDS` | `600` | `gateway/main.py` | Usage bucket cleanup period |
+| usage bucket retention | 25 hours | `core/database.py` | How long minute buckets are kept |
 | `TIMEOUT` | `30.0` seconds, `120.0` for reads | `providers/base.py` | Upstream timeout. The read value is the longest silence allowed, so without streaming it bounds how long a completion may take |
 | `DEFAULT_MAX_TOKENS` | `8192` | `providers/anthropic_provider.py` | Used when the caller sets neither `max_tokens` nor `max_completion_tokens`, because the Anthropic API requires one |
-| duration parse fallback | `60.0` seconds | `core/key_manager.py:98` | Used when a reset-duration header cannot be parsed |
+| duration parse fallback | `60.0` seconds | `core/key_manager.py` | Used when a reset-duration header cannot be parsed |

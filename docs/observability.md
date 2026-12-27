@@ -10,11 +10,11 @@ the gateway restarts.
 | Metric | Type | Labels | Incremented at |
 |---|---|---|---|
 | `switchboard_cache_hits_total` | Counter | — | `gateway/main.py`, on a cache hit |
-| `switchboard_cache_misses_total` | Counter | — | `gateway/main.py`, after the cache lookup returns nothing |
+| `switchboard_cache_misses_total` | Counter | — | `gateway/main.py`, for every request the cache did not answer, including streams and others that skip it |
 | `switchboard_provider_requests_total` | Counter | `provider`, `key_label`, `status` | `routing/router.py`, once per attempt |
 | `switchboard_provider_latency_seconds` | Histogram | `provider` | `routing/router.py`, on success only |
 | `switchboard_key_switches_total` | Counter | — | `routing/router.py`, on every attempt after the first |
-| `switchboard_tokens_processed_total` | Counter | `provider`, `key_label`, `direction` | `routing/router.py`, twice per success |
+| `switchboard_tokens_processed_total` | Counter | `provider`, `key_label`, `direction` | `routing/router.py`, twice per success, and per stream that broke or was cancelled |
 | `switchboard_active_keys` | Gauge | `provider` | `gateway/main.py` lifespan, **at startup only** |
 
 ### Label values
@@ -101,7 +101,7 @@ Two operational consequences:
 - **If the file is missing, Docker creates a directory at that path** and Prometheus fails
   to read it. Run `./setup.sh`; do not create it by hand.
 
-Known gap, flagged inline at `gateway/main.py:243-246`: `/metrics` reuses the admin scope
+Known gap, flagged in a comment beside the route in `gateway/main.py`: `/metrics` reuses the admin scope
 rather than having a metrics-only one, so the Prometheus container holds a **full admin
 credential**. The suggested fix is a `METRICS_TOKENS` scope in `gateway/auth.py`.
 
@@ -149,16 +149,17 @@ without `GOOGLE_API_KEY`.
 
 ## Logging
 
-`logging.basicConfig(level=logging.INFO)` in `gateway/main.py`, and nothing more. Six named
+`logging.basicConfig(level=logging.INFO)` in `gateway/main.py`, and nothing more. The named
 loggers:
 
 | Logger | Notable output |
 |---|---|
 | `switchboard.gateway` | Request model, cache hit/miss, provider failure, startup and shutdown |
-| `switchboard.admin` | (declared; quiet in practice) |
+| `switchboard.admin` | Custom provider added or deleted |
 | `switchboard.auth` | Warning per rejected token, with the scope name and never the value |
 | `switchboard.key_manager` | Key added, key marked exhausted, sweeper resets, below-threshold fallback |
 | `switchboard.router` | Key switches, 429/401/5xx per key, unexpected errors |
+| `switchboard.database` | Schema creation and migrations at startup |
 | `switchboard.cache` | Embedding errors, malformed entries, cache disabled at startup |
 
 Gaps worth knowing before you run this in production:

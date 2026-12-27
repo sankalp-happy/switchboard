@@ -1,7 +1,7 @@
 # Semantic cache
 
 `cache/redis_client.py`, class `RedisCache`. One instance is constructed at module scope in
-`gateway/main.py:252`.
+`gateway/main.py`.
 
 The cache matches on **meaning**, not on exact text. Two differently-worded prompts that
 embed close enough together return the same cached response.
@@ -123,10 +123,11 @@ miss:
 
 ## Data handling
 
-**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, every
-completion request has its message text sent to Google's `gemini-embedding-001` endpoint on
-both the read and the write path — and it happens regardless of which provider ultimately
-serves the completion. A request routed to Groq or Anthropic still has its prompt embedded
+**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, the message
+text of every request that can use the cache is sent to Google's `gemini-embedding-001`
+endpoint, once for the lookup and again for the write after a miss. Streams, and requests with
+tools or content parts, skip the cache and are not sent. It happens regardless of which
+provider ultimately serves the completion. A request routed to Groq or Anthropic still has its prompt embedded
 by Google.
 
 Cached prompts and responses live in Redis, unencrypted at rest, for one hour. Redis is not

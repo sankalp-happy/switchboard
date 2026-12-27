@@ -23,6 +23,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   messages and null `content` are accepted, and tool calls are returned. Anthropic requests
   and responses are translated both ways.
 - **Content parts**, including images.
+- **`tests/test_docs.py`** fails when the docs miss or invent a route, setting, metric or test
+  file, or contain a broken relative link.
 - **Every other chat parameter reaches the provider**, `max_tokens` included. The Anthropic
   adapter returns HTTP 400 for a parameter it cannot translate. Previously anything
   SwitchBoard did not know was silently dropped.
@@ -51,6 +53,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Anthropic replies are no longer cut off at 1024 tokens or reduced to their first content
   block.** The limit is the caller's `max_tokens`, or 8192 when unset.
 
+- **Documentation corrected against the code.** The docs site said the gateway had no
+  authentication and no license, its examples sent no token, and the manual setup steps left out
+  four required secrets. All pages now say that `ANTHROPIC_API_KEY` in `.env` has no effect on
+  requests.
 - **Failover no longer skips a healthy key.** When the best key was not the first one in
   the database, the first key was never tried, and the request failed with a key still
   available. The router now tries the best key first and then every other enabled key

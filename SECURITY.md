@@ -1,7 +1,8 @@
 # Security Policy
 
 SwitchBoard holds provider API keys. It encrypts them at rest with Fernet, stores
-them in SQLite, and guards every route except `/health` behind a bearer token. That
+them in SQLite, and guards every route except `/health` and the empty `/docs` page behind
+a bearer token. That
 makes it a credential custodian, so security reports matter more here than they do
 for most small projects. Thank you for taking the time.
 
@@ -59,7 +60,7 @@ Only the latest minor release gets fixes. There are no long-term support branche
 
 - Anything requiring an attacker to already hold a valid `ADMIN_TOKENS` value. Admin
   tokens are full control by design.
-- Vulnerabilities in Groq, Google, or Anthropic themselves. Report those to the vendor.
+- Vulnerabilities in the LLM providers themselves. Report those to the vendor.
 - Denial of service from sending a lot of traffic with a valid client token. Per-caller
   rate limiting is a known gap, tracked in [TODOS.md](docs/TODOS.md).
 - Anything that needs an attacker to already have shell access to the host.

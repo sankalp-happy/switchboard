@@ -26,8 +26,8 @@ updates:
       - "dependencies"
       - "ci"
 
-  # Note: Dependabot does not track the digest pin on the Dockerfile's base image.
-  # That is tracked as a P3 in TODOS.md.
+  # Bumps the Dockerfile's base image, tag and digest together. Stay on the Python version
+  # that numpy's pin in requirements.txt and the CI matrix allow.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:

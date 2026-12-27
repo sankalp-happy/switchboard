@@ -6,12 +6,12 @@
 |---|---|---|
 | Gateway app | `gateway/main.py` | FastAPI app, lifespan, the completion route, `/health`, docs routes, metrics mount |
 | Auth | `gateway/auth.py` | Two-scope bearer authentication, fail-closed at import |
-| Admin API | `gateway/admin.py` | Key CRUD, provider summary, usage and stats |
+| Admin API | `gateway/admin.py` | Key CRUD, custom providers, usage and stats |
 | Router | `routing/router.py` | Provider resolution, key selection, failover, metric emission |
 | Key manager | `core/key_manager.py` | Fernet encryption, key selection SQL, rate-limit accounting |
-| Providers | `providers/*.py` | One adapter per vendor, translating to and from the unified schema |
+| Providers | `providers/*.py` | A shared adapter for OpenAI-compatible vendors, including custom ones, and a translating one for Anthropic |
 | Semantic cache | `cache/redis_client.py` | Embedding generation, cosine similarity lookup, write-back |
-| Database | `core/database.py` | aiosqlite singleton, schema, per-key usage buckets |
+| Database | `core/database.py` | aiosqlite singleton, schema, custom providers, per-key usage buckets |
 | Config | `core/config.py` | `pydantic-settings` model, instantiated once at import |
 | Metrics | `core/metrics.py` | Prometheus counter/histogram/gauge definitions |
 
@@ -34,7 +34,7 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
 
 ## Request flow
 
-`gateway/main.py:347-413`, `chat_completions`.
+`gateway/main.py`, `chat_completions`.
 
 1. **Authenticate.** `Depends(require_client)` runs before the handler body. Unauthenticated
    callers never reach any provider quota. See [auth.md](auth.md).
@@ -45,7 +45,7 @@ to break a cycle: `gateway/main.py` imports `admin_router` from `gateway/admin.p
    `X-Cache: HIT` and `X-Semantic-Similarity`, return immediately — the provider is never
    called. Any exception here is caught and logged as a warning; a broken cache degrades to
    a miss rather than failing the request.
-4. **Route.** On a miss, increment `CACHE_MISSES` and call `router.route_request(request)`,
+4. **Route.** On a miss, or for a stream, increment `CACHE_MISSES` and call `router.route_request(request)`,
    or `router.stream_request(request)` for a stream.
    See [routing-and-keys.md](routing-and-keys.md).
 5. **Write back.** `cache.set_cached_response(...)`, also best-effort — a failure is logged
@@ -73,19 +73,21 @@ request ──► auth ──► parse body ────► cache ──HIT─�
 
 ## Startup flow
 
-`gateway/main.py:51-93`, the `lifespan` context manager.
+`gateway/main.py`, the `lifespan` context manager.
 
 1. `init_db()` — create the schema if absent, run the lightweight column migration.
 2. `key_manager.seed_from_env()` — if `GROQ_API_KEY` is set *and* there are no `groq` rows
    yet, insert it with the label `env-default`. It will not duplicate on restart.
-3. Set the `ACTIVE_KEYS` gauge per provider from the enabled keys in the database.
-4. **Redis probe.** `await cache.redis_client.ping()` sets the module global `_cache_status`
+3. Look up the default provider. An unknown `SWITCHBOARD_PROVIDER` is logged as an error, not
+   fatal, because it may name a custom provider that is added later.
+4. Set the `ACTIVE_KEYS` gauge per provider from the enabled keys in the database.
+5. **Redis probe.** `await cache.redis_client.ping()` sets the module global `_cache_status`
    to `"ok"` or `"unavailable"`. This exists because `redis.from_url()` is lazy and opens no
    connection at construction, and without `GOOGLE_API_KEY` the cache read path returns
    before it ever touches Redis — so a wrong `REDIS_PASSWORD` or a dead Redis was previously
    completely invisible. The probe **fails loud, not closed**: it logs an error and the
    gateway keeps serving, because the cache is an optimisation, not a security control.
-5. Spawn two background tasks (below).
+6. Spawn two background tasks (below).
 
 On shutdown both tasks are cancelled.
 
@@ -93,15 +95,16 @@ On shutdown both tasks are cancelled.
 
 | Task | Interval | Defined at | What it does |
 |---|---|---|---|
-| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py:96-108` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
-| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py:111-125` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
+| `_rate_limit_sweeper` | `SWEEPER_INTERVAL_SECONDS = 5` | `gateway/main.py` | Calls `key_manager.reset_expired_keys()`, which NULLs the remaining-quota columns for enabled keys whose `rate_limit_resets_at` has passed, making them selectable again |
+| `_usage_bucket_cleanup` | `USAGE_CLEANUP_INTERVAL_SECONDS = 600` | `gateway/main.py` | Calls `cleanup_old_buckets()`, deleting `key_usage_buckets` rows older than 25 hours |
 
 Both loops swallow non-cancellation exceptions and log a warning, so a transient database
 error does not silently kill the task for the lifetime of the process.
 
 ## State stores
 
-- **SQLite** (`SQLITE_DB_PATH`) — provider keys (encrypted), rate-limit state, usage buckets.
+- **SQLite** (`SQLITE_DB_PATH`) — provider keys (encrypted), custom providers, rate-limit state,
+  usage buckets.
   Single-writer; see [data-model.md](data-model.md).
 - **Redis** (`REDIS_URL`) — semantic cache entries only, 1-hour TTL. Nothing in Redis is
   authoritative; losing it costs cache hits and nothing else.

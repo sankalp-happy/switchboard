@@ -26,7 +26,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-That last command should print something like `182 passed, 1 deselected`. If it
+That last command should end with no failures and `1 deselected`. If it
 does not, that is a bug in the project and not in your setup — please open an issue.
 
 `requirements-dev.txt` pulls in `requirements.txt`, so it is the only file you need.
@@ -85,11 +85,10 @@ why — read the docstring before adding imports near the top of it.
 ## Running the full stack
 
 ```bash
-cp .env.example .env
 ./setup.sh
 ```
 
-`setup.sh` generates the secrets, remaps host ports if something already holds them, and
+`setup.sh` creates `.env`, generates the secrets, remaps host ports if something already holds them, and
 brings up the Compose stack. See the [README](README.md) for what ends up on which port.
 
 ## Making a change
@@ -112,6 +111,8 @@ site have not drifted, and builds the Docker image. All of it must pass before m
 - Re-adding the `.:/app` bind-mount to `docker-compose.yml`. It carried `.env` into the
   container next to the database it decrypts. `scripts/verify-hardening.sh` fails if you
   do, and the compose file explains the reasoning.
+- Adding a route, setting, metric or test file without documenting it.
+  `tests/test_docs.py` names the page that is missing it.
 - Editing `site/docs.html` without making the matching change in `README.md`. The README
   is canonical; a CI check compares the parts that must agree.
 

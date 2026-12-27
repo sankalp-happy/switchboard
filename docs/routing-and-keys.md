@@ -60,7 +60,7 @@ The provider is `request.provider` if present, otherwise the router's own defaul
 checked on every request, and once at startup for the default, where it is only logged.
 
 `Router.resolve_provider` looks for the name among the built-ins first, then among the custom
-providers in the database. The built-ins are a plain dict at `routing/router.py:38`:
+providers in the database. The built-ins are a plain dict, `BUILT_IN_PROVIDERS`:
 
 ```python
 {"groq": GroqProvider, "google": GoogleProvider, "anthropic": AnthropicProvider}
@@ -158,7 +158,8 @@ columns:
 
 Absent headers are simply omitted, and `update_rate_limits` returns early if nothing was
 parsed — a provider that sends no rate-limit headers leaves the key's quota columns `NULL`,
-which the selector reads as unlimited.
+which the selector reads as unlimited. Anthropic keys are always in that state, because its
+headers start with `anthropic-ratelimit-` instead.
 
 The adapters collect these by prefix: every response header whose lowercased name starts
 with `x-ratelimit` is passed through in `ProviderResult.rate_limit_headers`.
@@ -170,7 +171,7 @@ with `x-ratelimit` is passed through in `ProviderResult.rate_limit_headers`.
 seconds, and milliseconds. The minutes pattern is `(\d+)m(?!s)` so that `500ms` is not read
 as 500 minutes.
 
-**It never returns 0.** Anything that parses to zero or fails to parse returns `60.0`. A
+**It never returns 0 for a non-empty string.** Anything that parses to zero or fails to parse returns `60.0`. A
 zero would mean "already reset", which would make an exhausted key immediately selectable
 again.
 
@@ -207,8 +208,9 @@ equivalent seeding for Google or Anthropic keys; add those through the admin API
 
 ## Known gaps
 
-- Provider adapter coverage is thinnest exactly where failover lives. See
-  [development.md](development.md).
+- Quota for Anthropic keys is not tracked (see [Header parsing](#header-parsing)).
+- Query 2 sorts `rate_limit_reset_tokens`, which is a duration string, as text. `10s` sorts before
+  `5s`, so the fallback key is not always the one that resets first.
 - `MIN_TOKENS_THRESHOLD` is a token count compared against a request whose size is unknown
   in advance, so a key just above the threshold can still 429. The failover path is what
   makes that acceptable.

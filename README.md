@@ -31,7 +31,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 | API Framework       | FastAPI + Uvicorn                           |
 | Cache               | Redis 7 (async via `redis-py`)              |
 | Embeddings          | Google Gemini (`gemini-embedding-001`)      |
-| LLM Provider        | Groq, Google, Anthropic                      |
+| LLM Providers       | Groq, Google, Anthropic, any OpenAI-compatible service |
 | Key Storage         | SQLite + Fernet encryption (`cryptography`) |
 | Schemas / Validation| Pydantic v2                                 |
 | Admin UI            | Static HTML/CSS/JS + nginx (reverse proxy)  |
@@ -39,7 +39,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 | HTTP Client         | HTTPX (async)                               |
 | Testing             | pytest + pytest-asyncio                     |
 | Containerisation    | Docker + Docker Compose                     |
-| Language            | Python 3.11                                 |
+| Language            | Python 3.11+                                |
 
 ---
 
@@ -67,7 +67,7 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 │        │                                     │
 │        ▼                                     │
 │  ┌────────────┐                              │
-│  │  Provider   │  Groq API                   │
+│  │  Provider   │  LLM provider APIs          │
 │  │  Adapter    │─────────────────────────▶   │
 │  └────────────┘                              │
 └──────────────────────────────────────────────┘
@@ -88,8 +88,11 @@ SwitchBoard sits between your client applications and upstream LLM providers, of
 Provider keys are optional at install time; you can add them any time from the Admin UI:
 
 - **Groq** — [console.groq.com](https://console.groq.com) (chat completions)
-- **Google AI** — [aistudio.google.com](https://aistudio.google.com) (semantic-cache embeddings)
-- **Anthropic** — [console.anthropic.com](https://console.anthropic.com) (optional extra provider)
+- **Google AI** — [aistudio.google.com](https://aistudio.google.com) (chat completions and semantic-cache embeddings)
+- **Anthropic** — [console.anthropic.com](https://console.anthropic.com) (chat completions)
+
+Only `GROQ_API_KEY` is copied from `.env` into the gateway's key store. To send completions to
+Google or Anthropic, add their keys in the Admin UI, even if you gave them to `setup.sh`.
 
 Without `GOOGLE_API_KEY` the gateway still starts and serves requests — it just runs with
 the semantic cache disabled, and every response reports `X-Cache: MISS`.
@@ -104,9 +107,9 @@ cd switchboard
 ./setup.sh
 ```
 
-`setup.sh` verifies your Docker install, generates the Fernet `ENCRYPTION_KEY` for you,
-prompts for any provider keys you want to seed, writes `.env`, brings the stack up, and
-waits until every service reports healthy.
+`setup.sh` verifies your Docker install, generates the `ENCRYPTION_KEY`, access tokens and
+passwords for you, prompts for provider keys, writes `.env`, brings the stack up, and waits
+until the gateway reports healthy. It then prints your URLs and tokens.
 
 It is safe to re-run. Existing `.env` values are reused (never overwritten), and the file
 is backed up only when something actually changes.
@@ -123,6 +126,7 @@ generate it; every value already in your `.env` is kept as-is.
 | `--dry-run`         | Run all checks and write `.env`, but don't start containers   |
 | `--keep-on-failure` | Leave containers running after a failure, for live debugging  |
 | `--no-color`        | Plain output, no ANSI escapes                                 |
+| `--help`            | Show all options                                              |
 
 ### Port conflicts
 
@@ -151,10 +155,22 @@ so the cleanup doesn't cost you the evidence. Use `--keep-on-failure` to debug l
 <details>
 <summary>Manual setup (without the script)</summary>
 
+Create `.env` and generate the five required secrets into it:
+
 ```bash
 cp .env.example .env
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# paste the result as ENCRYPTION_KEY in .env, then:
+for name in ENCRYPTION_KEY ADMIN_TOKENS CLIENT_TOKENS REDIS_PASSWORD GRAFANA_ADMIN_PASSWORD; do
+  sed -i.bak "s|^$name=\$|$name=$(openssl rand -base64 32 | tr '+/' '-_')|" .env && rm .env.bak
+done
+```
+
+Prometheus reads its admin token from a file, which must exist before the first start:
+
+```bash
+sed -n 's/^ADMIN_TOKENS=//p' .env | tr -d '\n' > prometheus/scrape_token
+```
+
+```bash
 docker compose up --build
 ```
 
@@ -171,8 +187,7 @@ docker compose up --build
 | Prometheus      | http://localhost:9090         |
 | Grafana         | http://localhost:3001         |
 
-Confirm the gateway is up. `/health` is deliberately the only unauthenticated route, so
-this needs no token:
+Confirm the gateway is up. `/health` is deliberately open, so this needs no token:
 
 ```bash
 curl http://localhost:8000/health
@@ -223,9 +238,8 @@ redis-server
 ### 4. Set environment variables
 
 ```bash
-export GROQ_API_KEY="gsk_..."
-export GOOGLE_API_KEY="AIza..."
-export ANTHROPIC_API_KEY="sk-ant-..."
+export GROQ_API_KEY="gsk_..."      # copied into the key store on first start
+export GOOGLE_API_KEY="AIza..."    # optional: turns on the semantic cache
 export ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 export REDIS_URL="redis://localhost:6379/0"
 
@@ -240,8 +254,8 @@ echo "admin:  $ADMIN_TOKENS"
 echo "client: $CLIENT_TOKENS"
 ```
 
-**Authentication.** Every route except `/health` requires a bearer token.
-`ADMIN_TOKENS` guards `/admin/*` and `/openapi.json` and also works on `/v1/*`;
+**Authentication.** Every route except `/health` and the empty `/docs` page requires a bearer
+token. `ADMIN_TOKENS` guards `/admin/*`, `/metrics` and `/openapi.json` and also works on `/v1/*`;
 `CLIENT_TOKENS` guards `/v1/*` only, so a client token can never read or modify
 your provider keys. Both accept a comma-separated list, so you can rotate
 without downtime: add the new token, migrate callers, then remove the old one.
@@ -258,11 +272,14 @@ uvicorn gateway.main:app --host 0.0.0.0 --port 8000 --reload
 
 ### Send a Chat Completion Request
 
-SwitchBoard exposes an OpenAI-compatible endpoint, so any standard OpenAI client works:
+SwitchBoard exposes an OpenAI-compatible endpoint, so any standard OpenAI client works. Use one of
+your `CLIENT_TOKENS` as the API key. `setup.sh` prints it and keeps it in `.env`.
 
 ```bash
+CLIENT_TOKEN="your-client-token"
+
 curl -X POST http://localhost:8000/v1/chat/completions \
-  -H "Authorization: Bearer $CLIENT_TOKENS" \
+  -H "Authorization: Bearer $CLIENT_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "llama-3.1-8b-instant",
@@ -300,7 +317,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8000/v1",
-    api_key="not-needed",  # auth is handled by SwitchBoard
+    api_key="your-client-token",  # an entry of CLIENT_TOKENS, not a provider key
 )
 
 response = client.chat.completions.create(
@@ -322,8 +339,8 @@ All admin endpoints are mounted under `/admin` and require an admin token.
 | `GET`    | `/admin/keys`          | List all keys (masked), filter by provider |
 | `DELETE` | `/admin/keys/{key_id}` | Delete a key by ID                         |
 | `PATCH`  | `/admin/keys/{key_id}` | Enable or disable a key                    |
-| `GET`    | `/admin/keys/usage`    | Per-key token usage over a time window     |
-| `GET`    | `/admin/providers`     | List providers with key counts and health  |
+| `GET`    | `/admin/keys/usage`    | Per-key usage, last 24 hours and last minute |
+| `GET`    | `/admin/providers`     | List providers with their key counts       |
 | `POST`   | `/admin/providers`     | Add an OpenAI-compatible provider          |
 | `DELETE` | `/admin/providers/{name}` | Delete an added provider and its keys   |
 | `GET`    | `/admin/stats`         | Key totals and rate-limit status           |
@@ -336,8 +353,8 @@ schema enumerates every admin route.
 ### Example: Add a new API key
 
 ```bash
-# ADMIN_TOKENS is a comma-separated LIST, so pass one entry, not the variable.
-ADMIN_TOKEN="${ADMIN_TOKENS%%,*}"
+# One entry of ADMIN_TOKENS, which is a comma-separated list.
+ADMIN_TOKEN="your-admin-token"
 
 curl -X POST http://localhost:8000/admin/keys \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -414,14 +431,18 @@ Test modules:
 
 | File                        | Coverage Area                        |
 | --------------------------- | ------------------------------------ |
+| `tests/test_auth.py`        | Token parsing and the two scopes     |
 | `tests/test_admin_api.py`   | Admin CRUD endpoints                 |
 | `tests/test_key_manager.py` | Key encryption, rotation, rate limits|
 | `tests/test_routing.py`     | Router failover and key selection    |
 | `tests/test_semantic_cache.py` | Embedding-based cache logic       |
 | `tests/test_provider_routing.py` | Provider selection via request  |
+| `tests/test_custom_providers.py` | Adding, using and deleting custom providers |
+| `tests/test_usage_tracking.py` | Per-key usage buckets             |
 | `tests/test_chat_parameters.py` | Tools, content parts, parameter forwarding, Anthropic translation |
 | `tests/test_streaming.py`   | SSE streaming, mid-stream failures, client disconnects |
-| `tests/test_token_exhaustion.py` | Rate-limit exhaustion scenarios |
+| `tests/test_token_exhaustion.py` | The key-rotation load generator |
+| `tests/test_docs.py`        | That the docs match the code         |
 
 ---
 
@@ -470,6 +491,8 @@ switchboard/
 │   ├── workflows/ci.yml     # Tests on 3.11/3.12, docs drift check, docker build
 │   ├── ISSUE_TEMPLATE/      # Bug report + feature request forms
 │   └── dependabot.yml       # pip, github-actions, docker
+├── setup.sh                 # One-command install
+├── .env.example             # Every setting, with comments
 ├── docker-compose.yml       # Full-stack orchestration
 ├── Dockerfile               # Gateway container (digest-pinned base)
 ├── requirements.txt         # Runtime dependencies, pinned
@@ -486,17 +509,18 @@ switchboard/
 | Variable          | Required | Default                    | Description                                      |
 | ----------------- | -------- | -------------------------- | ------------------------------------------------ |
 | `ENCRYPTION_KEY`  | Yes      | —                          | Fernet key for encrypting API keys at rest        |
-| `ADMIN_TOKENS`    | Yes      | —                          | Comma-separated. Guards `/admin/*` + `/openapi.json`; also valid on `/v1/*` |
+| `ADMIN_TOKENS`    | Yes      | —                          | Comma-separated. Guards `/admin/*`, `/metrics` and `/openapi.json`; also valid on `/v1/*` |
 | `CLIENT_TOKENS`   | Yes      | —                          | Comma-separated. Guards `/v1/*` only              |
-| `REDIS_PASSWORD`  | Yes      | —                          | Redis `requirepass`; required by docker compose   |
-| `GROQ_API_KEY`    | No       | `""`                       | Default Groq key (can also add via Admin API)     |
-| `GOOGLE_API_KEY`  | No       | `""`                       | Google AI key for embedding generation            |
-| `ANTHROPIC_API_KEY` | No     | `""`                       | Anthropic API key for provider routing            |
+| `REDIS_PASSWORD`  | Compose only | —                      | Redis `requirepass`                               |
+| `GRAFANA_ADMIN_PASSWORD` | Compose only | —               | Password of the Grafana `admin` user              |
+| `GROQ_API_KEY`    | No       | `""`                       | Copied into the key store at startup if it has no Groq key |
+| `GOOGLE_API_KEY`  | No       | `""`                       | Turns on the semantic cache. Used for embeddings only |
+| `ANTHROPIC_API_KEY` | No     | `""`                       | Has no effect on requests; add the key via the Admin API |
 | `SWITCHBOARD_PROVIDER` | No  | `"groq"`                  | Default provider when request omits `provider`    |
-| `REDIS_URL`       | No       | `redis://localhost:6379/0` | Redis connection URL                              |
+| `REDIS_URL`       | No       | `redis://localhost:6379/0` | Redis connection URL. Compose sets its own        |
 | `SQLITE_DB_PATH`  | No       | `data/switchboard.db`      | Path to the SQLite database file                  |
-| `PORT`            | No       | `8000`                     | Gateway listen port *inside* the container        |
-| `HOST`            | No       | `0.0.0.0`                  | Gateway bind address                              |
+| `PORT`            | No       | `8000`                     | Only for `python -m gateway.main`. Docker and the `uvicorn` command set the port themselves |
+| `HOST`            | No       | `0.0.0.0`                  | Same                                              |
 
 ### Host port mappings
 
@@ -507,8 +531,6 @@ automatically, remapping any that are already in use; set them yourself to pin a
 | ------------------ | ------- | ---------- |
 | `GATEWAY_PORT`     | `8000`  | Gateway    |
 | `ADMIN_UI_PORT`    | `3000`  | Admin UI   |
-| `REDIS_PASSWORD`   | generated | Redis auth — required by docker compose |
-| `GRAFANA_ADMIN_PASSWORD` | generated | Grafana admin login — required by docker compose |
 | `PROMETHEUS_PORT`  | `9090`  | Prometheus |
 | `GRAFANA_PORT`     | `3001`  | Grafana    |
 
@@ -519,15 +541,16 @@ automatically, remapping any that are already in use; set them yourself to pin a
 Worth knowing before you deploy this, because a self-hosted gateway implies your traffic
 stays with you and one feature is an exception.
 
-**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, every
-completion request has its message text sent to Google's `gemini-embedding-001` endpoint
-to produce the embedding used for cache lookup. This happens on both the read and write
-path, and it happens regardless of which provider ultimately serves the completion — a
-request routed to Groq or Anthropic still has its prompt embedded by Google.
+**Semantic caching sends prompt text to Google.** When `GOOGLE_API_KEY` is set, the
+message text of every request that can use the cache is sent to Google's
+`gemini-embedding-001` endpoint to produce the embedding used for cache lookup. It happens
+regardless of which provider ultimately serves the completion — a request routed to Groq or
+Anthropic still has its prompt embedded by Google. Streams, and requests with tools or content
+parts such as images, skip the cache and are not sent.
 
 **Cached prompts and responses are stored in Redis** for a 1-hour TTL
 (`cache/redis_client.py`). The stored payload contains the embedding vector, the full
-response body, and the model name. Redis is not published to the host by Docker Compose
+response body, and the model, provider and parameters of the request. Redis is not published to the host by Docker Compose
 and is password-protected, but the data is at rest unencrypted inside it.
 
 **To turn all of this off, leave `GOOGLE_API_KEY` unset.** The gateway starts normally,

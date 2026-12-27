@@ -43,8 +43,10 @@ step 4: knowing which keys you have, how much quota each has left, and what happ
 
 ## Conventions used here
 
-- Code is cited as `path/to/file.py:LINE`. Line numbers drift; the symbol name next to
-  them is the durable part.
+- Code is cited by file and symbol name, never by line number, because line numbers go
+  stale with every edit.
+- `tests/test_docs.py` fails when a route, environment variable, metric or test file is
+  missing from the pages that list them. It cannot check prose, so update that by hand.
 - Constants are quoted with their value and the file that defines them.
 - Known limitations link to the matching entry in [TODOS.md](TODOS.md) rather than
   re-arguing the tradeoff here.
