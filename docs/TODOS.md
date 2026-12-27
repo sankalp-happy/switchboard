@@ -1,179 +1,164 @@
 # TODOS
 
-Known gaps, each with enough context to pick one up cold. These are **tracked**, not
-undiscovered — the [root README](../README.md) links here from its Limitations section, and
-so does [SECURITY.md](../SECURITY.md).
+Known gaps, each with enough context to start on it. The [root README](../README.md) and
+[SECURITY.md](../SECURITY.md) link here.
 
-Every item below states what it is, why it matters, and where in the code it lives.
+| Item | Area | Priority | Effort |
+|---|---|---|---|
+| [Verify against real providers and clients](#verify-against-real-providers-and-clients) | Testing | **P1** | S |
+| [Check the similarity threshold](#check-the-similarity-threshold) | Cache | P2 | S |
+| [Callers can open a circuit breaker](#callers-can-open-a-circuit-breaker) | Security | P2 | M |
+| [Refused requests fill the request log](#refused-requests-fill-the-request-log) | Security | P2 | S |
+| [Share limits between processes](#share-limits-between-processes) | Scaling | P3 | L |
+| [Make budgets stricter](#make-budgets-stricter) | Limits | P3 | M |
+| [Tiered prices](#tiered-prices) | Costs | P3 | M |
+| [Quotas per model](#quotas-per-model) | Routing | P3 | M |
+| [A token only for metrics](#a-token-only-for-metrics) | Security | P3 | S |
+| [Cover the background tasks](#cover-the-background-tasks) | Testing | P3 | S |
 
-## Summary
-
-| Item | Area | Priority | Effort | Reference |
-|---|---|---|---|---|
-| [Isolate the semantic cache per caller](#isolate-the-semantic-cache-per-caller) | Security | **P1** | M | [caching.md](caching.md) |
-| [Per-caller rate limiting](#per-caller-rate-limiting-on-v1chatcompletions) | Security | P2 | M | [auth.md](auth.md) |
-| [Replace the cache keyspace scan](#replace-the-semantic-cache-keyspace-scan-with-a-vector-index) | Performance | P2 | S then L | [caching.md](caching.md) |
-| [Raise gateway coverage](#raise-gateway-coverage) | Testing | P2 | S | [development.md](development.md) |
-| [Verify the OpenAI contract](#verify-the-openai-compatibility-contract) | Testing | P2 | S | [api-reference.md](api-reference.md) |
-| [Run the container as non-root](#run-the-gateway-container-as-a-non-root-user) | Infrastructure | P3 | S | [deployment.md](deployment.md) |
-
-Good first contributions: **raise gateway coverage** (well-scoped, no credentials needed,
-obvious success criterion) and **step 1 of the keyspace scan** (`KEYS` to `SCAN`, two lines).
+Good first contributions: **a token only for metrics** and **cover the background tasks**. Neither
+needs credentials.
 
 ---
 
-## Security
-
-### Isolate the semantic cache per caller
-
-**What:** Namespace cache entries by caller identity so one client token cannot receive
-another's cached response.
-
-**Why:** `CLIENT_TOKENS` is a comma-separated list by design — `.env.example` describes
-handing individual entries to different API callers. But the cache does not know who is
-asking. `RedisCache._scope` in `cache/redis_client.py` limits a hit to the same model,
-provider and parameters, but has no caller component. `gateway/main.py` calls the cache with
-only the request — `require_client` has already run but the token is never threaded through. So in any deployment with more than one client token, caller B asking
-something semantically close to caller A's prompt receives A's response.
-
-**Context:** The fix is to pass the authenticated caller through from `require_client`
-into the cache and add it to the scope, or scope both the write key and the scan to
-`nexus:cache:{caller_hash}:*`.
-Hash the token rather than storing it. This touches the same two functions as the
-keyspace-scan item below, so the two are cheaper done together than separately — and
-namespacing the scan shrinks it, which partially addresses that item as a side effect.
-
-Note that `require_client` currently returns `None`; threading caller identity through
-means changing it to return the matched token (or a hash of it) and taking it as a handler
-argument rather than a bare `dependencies=[...]` entry.
-
-Decided on 2026-08-22 to ship v0.2.0 with this documented here rather than fixed, and
-without a README disclosure. Revisit before recommending SwitchBoard for any deployment
-serving more than one caller.
-
-**Effort:** M
-**Priority:** P1
-**Depends on:** None
-
-### Per-caller rate limiting on `/v1/chat/completions`
-
-**What:** Rate-limit completion requests per client token.
-
-**Why:** Authentication answers "may you call this?" but not "how much?" A leaked or
-misbehaving client token can still exhaust every provider's quota at full speed.
-The auth PR is what makes this possible at all — before it there was no caller identity to
-limit against.
-
-**Context:** Substantial counting machinery already exists but is pointed at provider keys
-rather than callers: `core/key_manager.py` parses provider rate-limit headers into
-`rate_limit_remaining_tokens` / `rate_limit_remaining_requests`, and `core/database.py`
-maintains usage buckets queryable via `get_usage_stats(minutes=...)` with a background
-cleanup task, `_usage_bucket_cleanup` in `gateway/main.py`. Redis is already a dependency and is the natural
-counter store.
-
-Open policy question: one global limit, or per-token limits configured alongside the token
-itself — the latter argues for eventually moving tokens into the DB (see the virtual-keys
-idea rejected during the auth review). Note that tokens are currently parsed once at import
-into frozensets (`gateway/auth.py`), so per-token configuration would also mean giving
-up "restart to change a token".
-
-**Effort:** M
-**Priority:** P2
-**Depends on:** None (the auth work it needed has landed)
-
-## Performance
-
-### Replace the semantic cache keyspace scan with a vector index
-
-**What:** Stop scanning and downloading the entire Redis keyspace on every completion
-request.
-
-**Why:** Every cache lookup issues `KEYS nexus:cache:*`, then one `GET` per key, then
-computes cosine similarity in Python for each. That is O(cache size) network round trips
-plus O(cache size) numpy operations before the request can even be routed. `KEYS`
-additionally blocks the whole Redis server for the duration of the scan, so one slow lookup
-degrades every other caller. Cost grows silently as the cache fills.
-
-**Context:** `get_cached_response` in `cache/redis_client.py`, where a comment already
-flags it as an MVP shortcut. Entries are written with a 1h TTL, so the keyspace
-grows with every unique prompt.
-
-Note the security link: before the auth PR this was also a DoS amplification vector — an
-anonymous caller could inflate the keyspace with unique prompts and slow every subsequent
-request. Authentication closed the attacker-driven half; the performance ceiling for
-legitimate traffic remains.
-
-Two increments, in order:
-
-1. **Cheap:** swap `KEYS` for `SCAN` (two lines). Removes the server-blocking behaviour.
-   Does not reduce the O(N) fetch-and-compare.
-2. **Real:** Redis Stack with a vector index, so similarity search is one indexed query.
-   Requires a new Redis image, an index schema, and a migration path for existing cache
-   entries.
-
-Step 2 changes the stored payload, so it interacts with the caller-isolation item above —
-if both are planned, design the key scheme once.
-
-**Effort:** S (step 1) / L (step 2)
-**Priority:** P2
-**Depends on:** None
-
 ## Testing
 
-### Raise gateway coverage
+### Verify against real providers and clients
 
-**What:** Add tests for what is still uncovered in `gateway/main.py`.
+**What:** Run the official OpenAI and Anthropic SDKs and Claude Code against the gateway, with a
+real key for each provider.
 
-**Why:** It is the thinnest file at 70%, against 88% overall and at least 90% for every
-provider adapter. The uncovered part is mostly the startup flow: the Redis probe, the
-active-keys gauge and the two background tasks. A failure there shows up only on a running
-deployment.
+**Why:** The tests simulate every provider, so they check our reading of the vendors'
+documentation, not what the vendors do. Claude Code has completed a tool loop, but only against a
+pretend provider.
 
-**Context:** Measured with `pytest --cov` on 2026-12-27. The `clean_db` fixture in
-`tests/conftest.py` never runs the app's lifespan, which is why none of it is reached. The
-adapters are covered through the `mock_upstream` fixture, which is the pattern to copy for
-anything that calls a provider.
+**Context:** Least certain, because the vendors do not document it: how Groq and Google report an
+error in the middle of a stream, and where they put usage. `providers/openai_compat.py` accepts
+every form we know of. The translations in `gateway/messages.py` and `gateway/responses.py`, and
+passing requests through to Anthropic, need the same check. Mark such tests `integration`, so that
+they stay opt-in.
 
-Good first contribution: well-scoped, no credentials needed, obvious success criterion.
+**Priority:** P1. **Effort:** S
 
-**Effort:** S
-**Priority:** P2
-**Depends on:** None
+### Cover the background tasks
 
-### Verify the OpenAI compatibility contract
+**What:** Test the parts of `gateway/main.py` that no test reaches.
 
-**What:** Run the official OpenAI SDK, and one coding agent, against the gateway with a real
-key for each provider.
+**Why:** It is the least covered file, at 77% where all others are at 89% or more (measured with
+`pytest --cov` on 2026-12-28). What is missing includes the loops `_rate_limit_sweeper` and
+`_usage_bucket_cleanup`. The second one also deletes old request log rows.
 
-**Why:** Tools, content parts, streaming and error shapes are implemented and tested, but only
-against a mocked network. "OpenAI-Compatible API" is the first bullet in the README, and the
-mocks encode our reading of each vendor's documentation, not the vendor's behaviour.
+**Context:** `tests/test_ops.py` already runs the app's startup and shutdown.
 
-**Context:** Least certain, because the vendors do not document it: how Groq and Google report
-an error in the middle of a stream, and where they put usage. `providers/openai_compat.py`
-accepts every form we know of. Write these as `integration` tests so they stay opt-in.
+**Priority:** P3. **Effort:** S
 
-**Effort:** S
-**Priority:** P2
-**Depends on:** None
+## Cache
 
-## Infrastructure
+### Check the similarity threshold
 
-### Run the gateway container as a non-root user
+**What:** Measure which questions share an answer at `CACHE_SIMILARITY_THRESHOLD=0.9`, with real
+embeddings.
 
-**What:** Add a `USER` directive to the Dockerfile.
+**Why:** The default comes from when the whole prompt was compared. Now it is only the last user
+message, as a vector of 768 numbers. A threshold that is too low gives wrong answers, and one that
+is too high saves nothing.
 
-**Why:** The gateway container runs as root. Any container security scanner run against a
-public repo flags it, and it is the standard hardening step this project has not taken.
+**Context:** `RedisCache.get_cached_response` in `cache/redis_client.py`. Collect pairs of questions
+that should and should not match, embed them, and compare the similarities. Needs a
+`GOOGLE_API_KEY`.
 
-**Context:** Deliberately deferred during the open-source release review on 2026-08-22, for
-a concrete reason worth recording: the `Dockerfile` does `mkdir -p /app/data` and
-`docker-compose.yml` mounts the named volume `switchboard-data` there. Adding a `USER`
-without giving that user ownership of the volume breaks `docker compose up` for anyone with
-an existing volume, because named-volume contents keep the ownership they were created with.
-The change is a `RUN adduser` plus `chown` plus `USER`, but it needs testing against both a
-fresh volume and a pre-existing one before it can land.
+**Priority:** P2. **Effort:** S
 
-**Effort:** S
-**Priority:** P3
-**Depends on:** None
+## Security
+
+### Callers can open a circuit breaker
+
+**What:** Do not let one caller's requests decide that a provider is down for everyone.
+
+**Why:** Five answers in a row with a 5xx open the provider's breaker for 30 seconds. A caller who
+finds a request that makes a provider answer 5xx can cause that on purpose. Aliases then use their
+other targets, which may be dearer or worse. Requests are not refused, because a target with an open
+breaker is still tried last.
+
+**Context:** `Router._route` in `routing/router.py` and `routing/breaker.py`. One way is to count
+failures only when they come from more than one caller.
+
+**Priority:** P2. **Effort:** M
+
+### Refused requests fill the request log
+
+**What:** Limit how many rows a caller can add to `request_log` with requests that are refused.
+
+**Why:** A request over a rate limit or budget still writes a row. A caller with a valid token can
+make the database grow by sending requests as fast as it can.
+
+**Context:** `RequestLog.write` in `gateway/completions.py`. Rows are deleted after
+`REQUEST_LOG_RETENTION_DAYS`. Counting repeated refusals in one row per minute would keep the
+information. Requests without a valid token are not logged.
+
+**Priority:** P2. **Effort:** S
+
+### A token only for metrics
+
+**What:** Add a scope that can read `/metrics` and nothing else.
+
+**Why:** Prometheus holds a full admin token, in `prometheus/scrape_token`. Whoever reads that file
+controls the gateway.
+
+**Context:** `gateway/auth.py` has the two existing scopes, and `gateway/main.py` guards `/metrics`
+with `require_admin`. `setup.sh` writes the token file.
+
+**Priority:** P3. **Effort:** S
+
+## Limits, costs and routing
+
+### Share limits between processes
+
+**What:** Keep rate limits, amounts held for running requests, and circuit breakers in Redis.
+
+**Why:** They are in the memory of one process. A restart resets them, and a second process would
+allow each caller the limit again. Prices are also kept in memory, so a second process would not
+notice a change.
+
+**Context:** `gateway/limits.py`, `routing/breaker.py` and `core/pricing.py`. SQLite allows one
+writer at a time, so more than one gateway also needs another database. Not worth doing before
+someone needs it.
+
+**Priority:** P3. **Effort:** L
+
+### Make budgets stricter
+
+**What:** Offer a way to never exceed a budget or a limit on tokens per minute.
+
+**Why:** Nobody knows the length of a reply in advance. `limits.check` holds back the prompt and at
+most 1000 reply tokens for each running request, so longer replies can go over. When a stream is cut
+off before the provider reports usage, the tokens are estimated at four bytes each.
+
+**Context:** `REPLY_ESTIMATE` in `gateway/limits.py`. Holding back the full `max_tokens` would be
+exact, but clients that always send a large value could then hardly run two requests at once. It
+would have to be a choice per token.
+
+**Priority:** P3. **Effort:** M
+
+### Tiered prices
+
+**What:** Support prices that depend on the prompt's length or the lifetime of a prompt cache.
+
+**Why:** Some models cost more for long prompts, and Anthropic charges more for cache entries that
+last one hour. The gateway has one price per kind of token, so it reports too little for these.
+
+**Context:** `Price.cost` and `DEFAULT_PRICES` in `core/pricing.py`. The list prices are only a
+starting point. Nothing updates them when a vendor changes its prices.
+
+**Priority:** P3. **Effort:** M
+
+### Quotas per model
+
+**What:** Track a provider key's remaining quota for each model.
+
+**Why:** Some providers have separate limits per model. The gateway tracks them per key, so when one
+model has used up its quota, an alias also puts off the provider's other models until the reset.
+
+**Context:** `KeyManager.used_up` in `core/key_manager.py` and its use in `Router._route`.
+
+**Priority:** P3. **Effort:** M

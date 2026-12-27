@@ -10,7 +10,6 @@ import json
 
 import httpx
 import pytest
-from unittest.mock import AsyncMock, patch
 
 from cache.redis_client import RedisCache
 from core.key_manager import key_manager
@@ -208,7 +207,9 @@ async def test_anthropic_reads_every_content_block(send):
                 "name": "get_weather", "arguments": '{"city": "Oslo"}'}}],
         },
     }]
-    assert body["usage"] == {"prompt_tokens": 105, "completion_tokens": 3, "total_tokens": 108}
+    assert body["usage"] == {
+        "prompt_tokens": 105, "completion_tokens": 3, "total_tokens": 108,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}}
 
 
 @pytest.mark.asyncio
@@ -261,13 +262,4 @@ async def test_provider_rejection_reaches_the_caller(send):
     {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]},
 ], ids=["tools", "tool_results", "content_parts"])
 async def test_cache_is_bypassed_for_tools_and_content_parts(body):
-    cache = RedisCache()
-    cache.redis_client = AsyncMock()
-    request = ChatCompletionRequest(model="m", **body)
-
-    with patch.object(RedisCache, "_get_embedding") as embed:
-        assert await cache.get_cached_response(request) == (None, -1.0)
-        await cache.set_cached_response(request, None)
-
-    embed.assert_not_called()
-    assert cache.redis_client.mock_calls == []
+    assert RedisCache().slot(ChatCompletionRequest(model="m", **body), "caller") is None

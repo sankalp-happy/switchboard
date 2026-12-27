@@ -1,170 +1,199 @@
 # Deployment
 
-For the one-command install, see the [root README](../README.md). This page documents what
-the stack actually is, why it is shaped the way it is, and what it does not do.
+The [README](../README.md) has the one-command install. This page is for whoever runs the gateway:
+what the stack consists of, and what to do about proxies, backups and upgrades.
 
-## Topology
+## Services
 
-Five Compose services.
-
-| Service | Image / build | Host port | Purpose |
+| Service | Image | Host port | Purpose |
 |---|---|---|---|
-| `gateway` | build `.` | `${GATEWAY_PORT:-8000}` -> 8000 | The FastAPI app |
-| `redis` | `redis:7-alpine` | **none** | Semantic cache |
-| `admin-ui` | build `./vis` | `${ADMIN_UI_PORT:-3000}` -> 3000 | nginx: static dashboard plus reverse proxy |
-| `prometheus` | `prom/prometheus:latest` | `${PROMETHEUS_PORT:-9090}` -> 9090 | Scrapes the gateway |
-| `grafana` | `grafana/grafana:latest` | `${GRAFANA_PORT:-3001}` -> 3000 | Dashboards |
+| `gateway` | built from `.` | `GATEWAY_PORT`, 8000 | The API |
+| `redis` | `redis:7-alpine` | none | The response cache |
+| `admin-ui` | built from `./vis` | `ADMIN_UI_PORT`, 3000 | nginx with the dashboard, and a proxy to the gateway |
+| `prometheus` | `prom/prometheus:latest` | `PROMETHEUS_PORT`, 9090 | Metrics |
+| `grafana` | `grafana/grafana:latest` | `GRAFANA_PORT`, 3001 | Charts |
 
-Dependency order: `admin-ui` -> `gateway` -> `redis`, and `grafana` -> `prometheus` ->
-`gateway`. These are `depends_on` only — start order, not readiness.
+All services restart by themselves unless you stop them. The gateway does not wait for Redis,
+because it can serve without it.
 
-One named volume, `switchboard-data`, mounted at `/app/data` in the gateway. This is the
-SQLite database and the only durable state. It survives `docker compose down` and is not
-touched by `setup.sh`.
+`setup.sh` creates `.env` with new secrets, picks free ports, starts the stack and waits for it.
+It is safe to run again: it keeps the values in `.env` and does not touch the data volume.
+`--minimal` leaves out Prometheus and Grafana. `./setup.sh --help` lists the other options.
 
-## The gateway image
+Compose passes only the settings named in `docker-compose.yml` to the gateway. A misspelled name in
+`.env` therefore has no effect. `setup.sh` warns about such names.
 
-`Dockerfile`, from `python:3.11-slim` **pinned by digest**
-(`sha256:9c900dea...`) rather than by tag, so a rebuild next month gets the same base CI
-tested against. Dependabot's docker ecosystem proposes the bumps, tag and digest
-together.
+## Container user and volume
 
-```
-mkdir /app/data
-COPY requirements.txt .          <- only requirements.txt, never requirements-dev.txt
-RUN pip install --no-cache-dir -r requirements.txt
-COPY . .
-ENV IN_DOCKER=true
-CMD uvicorn gateway.main:app --host 0.0.0.0 --port 8000
-```
+The server runs as user and group 10001, without any capabilities. The container itself starts as
+root: `docker-entrypoint.sh` gives the files in `/app/data` to that user, then switches to it. Volumes
+from older versions belong to root, so this makes them writable. Compose grants only the four
+capabilities the script needs, and sets `no-new-privileges`.
 
-The dependency install is a separate layer from `COPY . .` so a code change does not
-reinstall dependencies.
+- **A folder instead of the volume:** its files will belong to user 10001 on the host.
+- **`docker run --user`:** the script then cannot change any owner, so `/app/data` must already be
+  writable for that user.
+- **A mount that refuses `chown`:** the script prints a warning and goes on.
 
-`.dockerignore` keeps `.env`, `.env.*` (but not `.env.example`), `prometheus/scrape_token`,
-`data/`, `*.db`, `.env.backup.*` and `.env.snapshot.*` out of the build context.
+`scripts/test-container.sh` checks this for a new volume, for one owned by root and for `--user`.
+CI runs it on every change.
 
-### Invariants CI asserts
+## Health and readiness
 
-The `docker` job in `.github/workflows/ci.yml` builds the image and then proves two things
-rather than trusting them:
+Neither needs a token.
 
-1. `pip show pytest` finds nothing — the production image ships no test runner. This is the
-   entire point of the `requirements.txt` / `requirements-dev.txt` split.
-2. `/app/.env` does not exist — no secrets baked into the image.
+| Path | Answers |
+|---|---|
+| `/health` | Always 200 while the process runs. `cache` is `ok` or `unavailable` |
+| `/ready` | 200, or 503 if the database does not answer. Redis does not count |
 
-## Hardening decisions
+The image's health check uses `/ready`. Point a load balancer at `/ready` on the **gateway's** port.
+The dashboard's port does not pass it on, and answers 200 with the dashboard's page.
 
-Each of these is a deliberate absence, and each has an inline comment in the file explaining
-why. `scripts/verify-hardening.sh` asserts several of them against a running stack; run it
-after any change to `docker-compose.yml`, `vis/default.conf.template`, or the auth layer.
+## Behind a reverse proxy
 
-### The repo is not bind-mounted into the gateway
+SwitchBoard does not do TLS. If callers are not on the same machine or a private network, put a
+proxy with TLS in front, or tokens and prompts travel unencrypted.
 
-A `- .:/app` mount carried `.env` into the container, which put `ENCRYPTION_KEY` next to the
-database it decrypts — any code execution in the gateway would read every provider key and
-every token, defeating the encryption at rest entirely. `.dockerignore` does not apply to
-bind mounts, so it could not be excluded. The Dockerfile already `COPY`s the app in and the
-CMD has no `--reload`, so the mount bought nothing but a skipped rebuild.
+The proxy needs three settings:
 
-For hot-reload development, put the mount in an untracked `docker-compose.override.yml`,
-which Compose merges automatically for a local `up`.
+- **Body size: 32 MB.** That is the gateway's own limit. nginx allows 1 MB by default, which long
+  conversations and images exceed.
+- **No buffering of streams.** Answers are server-sent events and must arrive as they are written.
+  The gateway sends `X-Accel-Buffering: no`, which nginx obeys. Other proxies need their own setting.
+- **A read timeout over 120 seconds.** The gateway waits that long for a silent provider, and longer
+  if it then tries another key.
 
-### Redis is not published to the host
+For nginx:
 
-The gateway reaches it at `redis:6379` over the Compose network. Publishing it exposed the
-semantic cache — every prompt and every response — to anything that could route to the
-machine. It is also password-protected via `--requirepass`.
-
-### Required variables use the `:?` form
-
-```yaml
-command: redis-server --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD is required - run ./setup.sh to generate one}
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    client_max_body_size 32m;
+    proxy_buffering off;
+    proxy_read_timeout 150s;
+}
 ```
 
-Compose aborts with a named error rather than substituting empty. Without this,
-`REDIS_PASSWORD` unset produces `redis-server --requirepass` with a missing argument and a
-container that exits on startup; `GRAFANA_ADMIN_PASSWORD` unset would be silently accepted
-by Grafana as "no password set".
+The bundled nginx in `vis/default.conf.template` already allows 32 MB and 150 seconds.
 
-### Grafana anonymous access is off
+Compose publishes the gateway, dashboard, Prometheus and Grafana on all interfaces of the host.
+Close those ports in your firewall if only the proxy should be reachable.
 
-Grafana is published on the host, and every dashboard reads provider names, key labels and
-traffic volume.
+The gateway sends no CORS headers. The dashboard needs none, because the same nginx serves it and
+the API.
 
-### No CORS middleware
+## Backups
 
-nginx serves the dashboard *and* reverse-proxies `/admin/`, `/v1/`, `/health` to the
-gateway, and `vis/index.html` sets `API_BASE = ''`. Every dashboard call is therefore
-same-origin, and browsers never apply CORS to same-origin requests — so the middleware was
-protecting nothing, while `allow_origins=["*"]` with `allow_credentials=True` advertised the
-opposite.
+Two things are needed to restore an installation:
 
-If the dashboard is ever served from a different host than the gateway, add `CORSMiddleware`
-back with an explicit origin list. Never a wildcard, and never a wildcard together with
-credentials.
+- **The database**, `/app/data/switchboard.db` in the volume `switchboard-data`.
+- **`.env`.** Without its `ENCRYPTION_KEY` the provider keys in the database cannot be read.
 
-### nginx does not proxy `/metrics`
+Store them in different places: together they reveal every provider key. Redis needs no backup.
 
-The dashboard never fetched it, and the proxy was a second anonymous path to the metrics
-page on the admin-UI port. The four cache and routing response headers *are* explicitly
-passed through (`proxy_pass_header X-Cache` and friends) so the dashboard can display them.
-
-## setup.sh
-
-One command, idempotent, safe to re-run. Existing `.env` values are reused and never
-overwritten; the file is backed up only when something actually changes.
-
-Responsibilities:
-
-- Verify the Docker install.
-- Generate `ENCRYPTION_KEY` (Fernet), `ADMIN_TOKENS`, `CLIENT_TOKENS`, `REDIS_PASSWORD`,
-  `GRAFANA_ADMIN_PASSWORD`.
-- Prompt for any provider keys you want to seed.
-- Write `prometheus/scrape_token` (mode 600) from the first `ADMIN_TOKENS` entry.
-- Detect host port conflicts and **remap** rather than fighting for the port — it never kills
-  another process. Chosen ports are persisted to `.env` so URLs stay stable.
-- Clear orphaned containers from an interrupted earlier run
-  (`docker compose down --remove-orphans`). The data volume is never touched.
-- Bring the stack up and wait for the gateway to report healthy. The other services are checked
-  too, but only produce a warning if they are slow.
-- On failure: write `setup-failure-<timestamp>.log` **first**, then roll back the containers
-  it started, so a failed install leaves no ports occupied and you still have the evidence.
-
-Flags: `--minimal` (gateway + Redis + admin UI only), `--yes`, `--rebuild`, `--dry-run`,
-`--keep-on-failure`, `--no-color`.
-
-## Verifying a deployment
+Do not copy the database file while the gateway runs. Recent changes are in a second file,
+`switchboard.db-wal`. Let SQLite make the copy:
 
 ```bash
-curl http://localhost:8000/health          # no token needed
-./scripts/verify-hardening.sh              # reads tokens and ports from .env
+docker compose exec --user 10001 gateway python -c "
+import sqlite3
+sqlite3.connect('/app/data/switchboard.db').backup(sqlite3.connect('/tmp/backup.db'))"
+docker compose cp gateway:/tmp/backup.db ./switchboard-backup.db
 ```
 
-`verify-hardening.sh` asserts that Redis is not reachable from the host, that the admin API,
-completions, `/openapi.json` and `/metrics` refuse anonymous callers, that a client token cannot
-reach `/admin`, that no CORS headers are sent, that the repo is not bind-mounted, and that
-Grafana requires a login.
+To restore it, stop the gateway and replace the file. The old `-wal` and `-shm` files must go,
+because they belong to the old database:
 
-## Upgrading
+```bash
+docker compose stop gateway
+docker compose run --rm --no-deps -v "$PWD/switchboard-backup.db:/backup.db:ro" gateway sh -c \
+  'rm -f /app/data/switchboard.db-wal /app/data/switchboard.db-shm && cp /backup.db /app/data/switchboard.db'
+docker compose up -d gateway
+```
 
-The database schema is created and migrated by `init_db()` at startup, so upgrading is
-`git pull` and `docker compose up -d --build`. The code is baked into the image, so a restart
-without `--build` keeps running the old version. Note that a new column added to `SCHEMA_SQL` alone will **not** appear in
-an existing database — see the migration section of [data-model.md](data-model.md).
+The backup file must be readable for user 10001. Try a restore once before you rely on it.
 
-`GRAFANA_ADMIN_PASSWORD` became required after the initial release; a bare
-`docker compose up` on an older `.env` aborts with a named error until it is set. Re-run
-`./setup.sh`, which keeps every value already present.
+`docker compose down` keeps the volume. `docker compose down -v` deletes it.
+
+## Upgrading from 0.2.0
+
+Make a backup first. Then:
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+The code is inside the image, so without `--build` the old version keeps running. No setting has
+to be added to `.env`.
+
+What happens by itself at the first start:
+
+- New tables are added for client tokens, aliases, prices and the request log. Existing keys and
+  custom providers are kept.
+- The files in the volume are given to user 10001.
+- Old cache entries are no longer read. They expire within an hour.
+
+What you may notice:
+
+- **The cache works without `GOOGLE_API_KEY`.** Identical requests now get the same answer for an
+  hour. Set `CACHE_TTL_SECONDS=0` if you do not want that.
+- **Answers are cached per caller.** Callers that shared answers before now have their own, so there
+  can be fewer hits.
+- **Streams are real**, and are cached too. 0.2.0 ignored `stream: true`.
+- **`provider/model` names a provider.** A model id that starts with the name of one of your
+  providers and a slash now goes to that provider. See
+  [routing-and-keys.md](routing-and-keys.md#which-provider-and-model).
+- **The database grows** by one row per request. Rows are deleted after `REQUEST_LOG_RETENTION_DAYS`,
+  90 by default. They hold no prompts or answers.
+- **Redis is limited to 512 MB** and drops the least recently used answers beyond that.
+- **Requests over 32 MB are refused** with a 413.
+- **Services restart by themselves**, also after the host restarts.
+
+If you use your own Compose file, compare it with `docker-compose.yml`: the gateway needs the four
+capabilities if you drop the others, and new settings must be passed on by name.
+
+Going back to 0.2.0 has not been tested. Restore the backup if you do.
+
+## One process only
+
+Run one gateway container with one worker, which is what the image starts. Do not use `--workers` or
+`--scale gateway`.
+
+- Rate limits, circuit breakers and the price table are kept in the process. Two processes would
+  each allow the full rate limit.
+- SQLite is a local file. Several containers must not share it, least of all on a network drive.
+
+The process handles many requests at the same time, because it mostly waits for providers. To see
+what it can do on your machine, run `python scripts/benchmark.py`.
+
+## Checking an installation
+
+```bash
+curl http://localhost:8000/ready
+./scripts/verify-hardening.sh
+```
+
+The script reads tokens and ports from `.env`. It checks, among other things, that Redis cannot be
+reached from the host, that the admin API, chat completions, `/openapi.json` and `/metrics` refuse
+anonymous callers, that a client token cannot use `/admin`, and that the server does not run as
+root. Run it after every change to
+`docker-compose.yml` or `vis/default.conf.template`.
+
+These choices are deliberate, and the script fails if you undo them:
+
+- **The repository is not mounted into the gateway.** `.env` would come along, and with it the key that
+  decrypts the database. For live reloading during development, use an untracked
+  `docker-compose.override.yml`.
+- **Redis is not published.** It holds answers in plain text.
+- **Grafana requires a login.** Its charts show provider names and traffic.
 
 ## Known gaps
 
-| Gap | Detail |
-|---|---|
-| **The gateway container runs as root** | No `USER` directive. Deferred over named-volume ownership on `/app/data`; tracked P3 in [TODOS.md](TODOS.md) |
-| **Prometheus and Grafana float on `:latest`** | The only unpinned images in the stack. A rebuild can pick up a new major version |
-| **SQLite means one writer** | Fine for a single gateway instance; not a horizontally-scalable configuration store. Running two gateway replicas against one volume is not supported |
-| **No Kubernetes or Helm** | Compose is the only supported orchestration |
-| **No release automation** | CI has no release job. Releases are manual: bump `VERSION`, update `CHANGELOG.md`, tag |
-| **`depends_on` without healthchecks** | Start order only. The gateway can begin before Redis accepts connections; the startup probe logs it and the gateway serves without a cache |
-| **Prometheus holds a full admin token** | See [observability.md](observability.md) |
+- `prom/prometheus` and `grafana/grafana` use `:latest`, so a rebuild can bring a new major version.
+- Prometheus holds a full admin token. See [observability.md](observability.md).
+- Compose is the only supported way to run the stack. There are no Kubernetes files.
+- Releases are made by hand.

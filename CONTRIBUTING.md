@@ -69,9 +69,13 @@ async def test_something_real():
 ```
 
 And where you can, add a mocked unit test alongside it that covers the same logic.
-`tests/test_semantic_cache.py` is the worked example: the unit tests patch
-`RedisCache._get_embedding` with fixed vectors to exercise the 0.9 cosine gate, while
-the integration test verifies the real embedding API still agrees with that gate.
+`tests/test_semantic_cache.py` is the worked example: the unit tests replace
+`RedisCache._get_embedding` with fixed vectors, while the integration test asks the real
+embedding API.
+
+Tests that need a real Redis, in `tests/test_cache.py`, start `redis-server` themselves and are
+skipped if it is not installed. For a provider, copy the `mock_upstream` fixture in
+`tests/conftest.py`: everything but the network is real.
 
 ### Async tests
 
@@ -82,11 +86,16 @@ The suite uses `pytest-asyncio` in strict mode. Decorate async tests with
 anything that reaches `core.config`. That ordering is load-bearing and the file explains
 why — read the docstring before adding imports near the top of it.
 
-## Running the full stack
+## Running it
 
 ```bash
-./setup.sh
+python scripts/demo.py     # gateway, dashboard and a pretend provider, no Docker or keys
+./setup.sh                 # the full stack in Docker
 ```
+
+The demo is the quickest way to see a change to the gateway or the dashboard. Restart it after
+changing Python code; for files in `vis/`, reload the page. [scripts/README.md](scripts/README.md)
+describes the other tools.
 
 `setup.sh` creates `.env`, generates the secrets, remaps host ports if something already holds them, and
 brings up the Compose stack. See the [README](README.md) for what ends up on which port.
@@ -98,8 +107,9 @@ brings up the Compose stack. See the [README](README.md) for what ends up on whi
 3. Run `pytest` and make sure it is green.
 4. Open a pull request and fill in the template.
 
-CI runs the default suite on Python 3.11 and 3.12, checks that the README and the docs
-site have not drifted, and builds the Docker image. All of it must pass before merge.
+CI runs the default suite on Python 3.11 and 3.12, runs the benchmark script once, checks that
+the README and the docs site have not drifted, builds the Docker image and starts the Compose
+stack. All of it must pass before merge.
 
 ### Things that will get a PR sent back
 
@@ -138,8 +148,8 @@ the private reporting path.
 ## Looking for something to work on
 
 [`TODOS.md`](docs/TODOS.md) tracks known gaps with enough context to pick one up cold — what
-the problem is, why it matters, which files are involved, and where to start. The test
-coverage items are a reasonable first contribution.
+the problem is, why it matters, which files are involved, and where to start. It also names
+good first contributions.
 
 ## Code of Conduct
 

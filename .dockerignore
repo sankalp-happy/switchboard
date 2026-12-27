@@ -24,6 +24,7 @@ dist/
 # Env files (secrets)
 .env
 .env.*
+**/.env
 !.env.example
 
 # Prometheus scrape credential (a copy of an admin token). Only the Prometheus
@@ -77,6 +78,7 @@ pyrightconfig.json
 # never sees them — but `COPY . .` on a developer's machine reads the working tree,
 # not the index, and would otherwise bake them into the image.
 AGENTS.md
+.claude/
 setup-failure-*.log
 .env.backup.*
 .env.snapshot.*

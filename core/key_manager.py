@@ -6,7 +6,8 @@ rate-limit tracking, and key selection for provider routing.
 import logging
 import re
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Tuple, List, Dict, Any
+from email.utils import parsedate_to_datetime
+from typing import Optional, Tuple, List, Dict, Any, Iterator
 
 from cryptography.fernet import Fernet
 
@@ -75,27 +76,40 @@ def parse_rate_limit_headers(headers: dict) -> Dict[str, Any]:
     return result
 
 
+_UNIT_SECONDS = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+_DURATION_PART = r"(\d+(?:\.\d+)?)(ms|h|m|s)"
+
+
 def parse_duration_to_seconds(duration_str: str) -> float:
     """
-    Parse Groq-style duration strings like '1m6s', '6.123s', '59m59s', '500ms'
-    into total seconds (float).
+    Seconds in a duration such as '1h2m3s', '6.123s', '500ms', or '30' (already seconds).
+    Anything else counts as 60: too long a pause is cheaper than hammering a spent key.
     """
-    if not duration_str:
-        return 0.0
-    total = 0.0
-    # Match minutes
-    m = re.search(r'(\d+)m(?!s)', duration_str)
-    if m:
-        total += int(m.group(1)) * 60
-    # Match seconds (possibly fractional)
-    s = re.search(r'([\d.]+)s$', duration_str)
-    if s:
-        total += float(s.group(1))
-    # Match milliseconds
-    ms = re.search(r'(\d+)ms', duration_str)
-    if ms:
-        total += int(ms.group(1)) / 1000.0
-    return total if total > 0 else 60.0  # default 60s if we can't parse it
+    text = duration_str.strip()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    if re.fullmatch(f"(?:{_DURATION_PART})+", text):
+        return sum(float(n) * _UNIT_SECONDS[unit] for n, unit in re.findall(_DURATION_PART, text))
+    return 60.0
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Seconds to wait according to a Retry-After header: a number or an HTTP date."""
+    if not value:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", value.strip()):
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError):
+        return None
+
+
+def _seconds_from_now(seconds: float) -> str:
+    # Capped, because the number comes from a provider and a huge one overflows the date.
+    seconds = min(seconds, 30 * 86400)
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -106,6 +120,11 @@ class KeyManager:
     """Singleton-style manager — instantiate once at startup."""
 
     MIN_TOKENS_THRESHOLD = 100  # consider a key "exhausted" below this
+    # In SQL. An unknown quota is not a used-up one.
+    _USED_UP = (
+        f"(COALESCE(rate_limit_remaining_tokens <= {MIN_TOKENS_THRESHOLD}, 0) "
+        "OR COALESCE(rate_limit_remaining_requests <= 0, 0))"
+    )
 
     # ---- key CRUD ----
 
@@ -167,81 +186,50 @@ class KeyManager:
 
     # ---- key selection ----
 
-    async def get_available_key(self, provider: str) -> Tuple[str, int]:
+    async def get_keys(self, provider: str) -> Iterator[Tuple[str, int]]:
         """
-        Pick the best available key for a provider:
-        1. Prefer keys that have NEVER been used (NULL remaining — treat as unlimited).
-        2. Then keys with remaining_tokens > threshold, sorted DESC by remaining.
-        3. Fallback: pick the key with the soonest reset time.
-        4. If none at all, raise RuntimeError.
-        Returns (decrypted_api_key, key_id).
+        A provider's enabled keys as (api_key, key_id), in the order to try them: unknown quota
+        first (never used, or reset since), then the most tokens left, then, among keys that
+        are used up, the soonest reset. Each key is decrypted only when it is reached.
         """
         db = await get_db()
-        # First: keys with remaining tokens above threshold.
-        # NULL means never used = unlimited, so sort those FIRST.
         cursor = await db.execute(
-            """
-            SELECT id, api_key_encrypted, rate_limit_remaining_tokens
+            f"""
+            SELECT id, api_key_encrypted, rate_limit_remaining_tokens AS remaining
             FROM api_keys
             WHERE provider = ? AND is_enabled = 1
-              AND (rate_limit_remaining_tokens IS NULL
-                   OR rate_limit_remaining_tokens > ?)
             ORDER BY
-              CASE WHEN rate_limit_remaining_tokens IS NULL THEN 0 ELSE 1 END,
-              rate_limit_remaining_tokens DESC
-            """,
-            (provider.lower(), self.MIN_TOKENS_THRESHOLD),
-        )
-        row = await cursor.fetchone()
-        if row:
-            plain = decrypt_key(row["api_key_encrypted"])
-            return plain, row["id"]
-
-        # Fallback: pick key with soonest reset
-        cursor = await db.execute(
-            """
-            SELECT id, api_key_encrypted
-            FROM api_keys
-            WHERE provider = ? AND is_enabled = 1
-            ORDER BY rate_limit_reset_tokens ASC NULLS LAST
-            LIMIT 1
+              CASE WHEN {self._USED_UP} THEN 2 WHEN remaining IS NULL THEN 0 ELSE 1 END,
+              CASE WHEN NOT {self._USED_UP} THEN remaining END DESC,
+              rate_limit_resets_at ASC NULLS LAST,
+              id
             """,
             (provider.lower(),),
         )
-        row = await cursor.fetchone()
-        if row:
-            plain = decrypt_key(row["api_key_encrypted"])
-            logger.warning(
-                f"All keys for {provider} below threshold — using key id={row['id']} (soonest reset)"
-            )
-            return plain, row["id"]
+        return self._decrypted(await cursor.fetchall())
 
-        raise RuntimeError(f"No enabled API keys available for provider '{provider}'")
-
-    async def get_all_keys(self, provider: str) -> List[Tuple[str, int]]:
-        """
-        Return all enabled keys for a provider, regardless of exhaustion state.
-        Returns list of (decrypted_api_key, key_id).
-        """
+    async def used_up(self, provider: str) -> bool:
+        """True if there are enabled keys, but none can be expected to work before its reset."""
         db = await get_db()
         cursor = await db.execute(
-            """
-            SELECT id, api_key_encrypted
-            FROM api_keys
-            WHERE provider = ? AND is_enabled = 1
-            ORDER BY id
-            """,
-            (provider.lower(),),
+            f"SELECT MIN({self._USED_UP} AND COALESCE(rate_limit_resets_at > ?, 0)) "
+            "FROM api_keys WHERE provider = ? AND is_enabled = 1",
+            (datetime.now(timezone.utc).isoformat(), provider.lower()),
         )
-        rows = await cursor.fetchall()
-        if not rows:
-            raise RuntimeError(f"No enabled API keys available for provider '{provider}'")
+        return bool((await cursor.fetchone())[0])
 
-        results: List[Tuple[str, int]] = []
+    @staticmethod
+    def _decrypted(rows) -> Iterator[Tuple[str, int]]:
         for row in rows:
-            plain = decrypt_key(row["api_key_encrypted"])
-            results.append((plain, row["id"]))
-        return results
+            try:
+                api_key = decrypt_key(row["api_key_encrypted"])
+            except Exception as e:
+                logger.error(
+                    "Skipping key id=%s: it cannot be decrypted (%s). Was ENCRYPTION_KEY changed?",
+                    row["id"], type(e).__name__,
+                )
+                continue
+            yield api_key, row["id"]
 
     # ---- rate-limit updates ----
 
@@ -257,11 +245,12 @@ class KeyManager:
             vals.append(val)
         # Compute absolute reset time from the reset duration headers
         reset_dur = parsed.get("rate_limit_reset_tokens") or parsed.get("rate_limit_reset_requests")
+        if parsed.get("rate_limit_remaining_requests") == 0:
+            # The key has to wait for this one, however soon its tokens are back.
+            reset_dur = parsed.get("rate_limit_reset_requests") or reset_dur
         if reset_dur:
-            secs = parse_duration_to_seconds(str(reset_dur))
-            resets_at = (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat()
             sets.append("rate_limit_resets_at = ?")
-            vals.append(resets_at)
+            vals.append(_seconds_from_now(parse_duration_to_seconds(reset_dur)))
         sets.append("last_used_at = ?")
         vals.append(datetime.now(timezone.utc).isoformat())
         vals.append(key_id)
@@ -270,23 +259,29 @@ class KeyManager:
         await db.execute(sql, vals)
         await db.commit()
 
-    async def mark_key_exhausted(self, key_id: int):
-        """Set remaining tokens/requests to 0 for a key."""
-        now = datetime.now(timezone.utc)
-        # Default reset in 60s if we don't have a better value
-        default_resets_at = (now + timedelta(seconds=60)).isoformat()
+    async def mark_key_exhausted(self, key_id: int, retry_after: str | None = None):
+        """
+        Set remaining tokens/requests to 0 for a key. `retry_after` is the 429's Retry-After
+        header; without one the reset time already known is kept, or else it is 60s from now.
+        """
+        seconds = parse_retry_after(retry_after)
         db = await get_db()
         await db.execute(
             """UPDATE api_keys
                SET rate_limit_remaining_tokens = 0,
                    rate_limit_remaining_requests = 0,
-                   rate_limit_resets_at = COALESCE(rate_limit_resets_at, ?),
+                   rate_limit_resets_at = COALESCE(?, rate_limit_resets_at, ?),
                    last_used_at = ?
                WHERE id = ?""",
-            (default_resets_at, now.isoformat(), key_id),
+            (
+                None if seconds is None else _seconds_from_now(seconds),
+                _seconds_from_now(60),
+                datetime.now(timezone.utc).isoformat(),
+                key_id,
+            ),
         )
         await db.commit()
-        logger.warning(f"Key id={key_id} marked as exhausted (resets_at={default_resets_at})")
+        logger.warning(f"Key id={key_id} marked as exhausted (retry after: {retry_after})")
 
     # ---- seeding helper ----
 

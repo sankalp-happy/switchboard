@@ -1,15 +1,16 @@
 import json
+import math
 from abc import ABC, abstractmethod
+from contextlib import suppress
+from datetime import datetime, timezone
 from typing import AsyncIterator, Dict
 
+import anyio
 import httpx
 
+from core import http
+from core.http import TIMEOUT  # noqa: F401  (imported from here elsewhere)
 from core.schemas import ChatCompletionRequest, ProviderResult
-
-# The read timeout is the longest silence allowed, not a limit on the whole request.
-# Without streaming, though, a completion is silent until it is finished, so this has
-# to be long enough to generate a few thousand tokens.
-TIMEOUT = httpx.Timeout(30.0, read=120.0)
 
 
 class UnsupportedParameterError(ValueError):
@@ -20,9 +21,31 @@ class UnsupportedParameterError(ValueError):
         self.param = param
 
 
+class ProviderStreamError(RuntimeError):
+    """The provider reported a failure inside a stream that had begun with a 200."""
+
+    def __init__(self, event):
+        super().__init__(f"Provider sent an error mid-stream: {event}")
+        self.event = event
+
+
 def rate_limit_headers(response: httpx.Response) -> Dict[str, str]:
     """The headers core/key_manager.py tracks quota with."""
-    return {k: v for k, v in response.headers.items() if k.lower().startswith("x-ratelimit")}
+    result = {k: v for k, v in response.headers.items() if k.lower().startswith("x-ratelimit")}
+
+    # Anthropic has its own names, and says when a limit resets instead of in how long.
+    for limit in ("requests", "tokens"):
+        for field in ("limit", "remaining", "reset"):
+            value = response.headers.get(f"anthropic-ratelimit-{limit}-{field}")
+            if value and field == "reset":
+                try:
+                    left = datetime.fromisoformat(value) - datetime.now(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                value = f"{max(0, math.ceil(left.total_seconds()))}s"
+            if value:
+                result[f"x-ratelimit-{field}-{limit}"] = value
+    return result
 
 
 class LLMProvider(ABC):
@@ -48,10 +71,9 @@ class LLMProvider(ABC):
 
     async def _events(self, payload: dict) -> AsyncIterator[dict]:
         """POST a streaming request and yield the JSON payload of each server-sent event."""
-        async with (
-            httpx.AsyncClient(timeout=TIMEOUT) as client,
-            client.stream("POST", self.base_url, headers=self.headers, json=payload) as response,
-        ):
+        async with http.client().stream(
+            "POST", self.base_url, headers=self.headers, json=payload
+        ) as response:
             if not response.is_success:
                 await response.aread()  # keep the error body readable after the stream closes
                 response.raise_for_status()
@@ -60,24 +82,21 @@ class LLMProvider(ABC):
             # Not aiter_lines(): it also splits on characters such as U+2028, which are
             # legal inside a JSON string.
             buffer = b""
-            async for data in response.aiter_bytes():
+            body = response.aiter_bytes()
+            async for data in body:
                 *lines, buffer = (buffer + data).split(b"\n")
                 for line in lines:
                     event = line.removeprefix(b"data:").strip()
                     if not line.startswith(b"data:") or not event:
                         continue
                     if event == b"[DONE]":
+                        # The connection can only be reused if the body is read to its end,
+                        # which should follow at once. The answer is complete either way.
+                        with anyio.move_on_after(0.5), suppress(httpx.HTTPError):
+                            async for _ in body:
+                                pass
                         return
                     event = json.loads(event)
                     if not isinstance(event, dict) or event.get("error"):
-                        raise RuntimeError(f"Provider sent an error mid-stream: {event}")
+                        raise ProviderStreamError(event)
                     yield event
-
-    @abstractmethod
-    async def health_check(self) -> bool:
-        pass
-
-    @abstractmethod
-    async def get_cost_per_token(self) -> Dict[str, float]:
-        """Returns input and output cost per token"""
-        pass

@@ -1,110 +1,61 @@
 # Development reference
 
-For the five-minute "clone to green test run" path, read
-[CONTRIBUTING.md](../CONTRIBUTING.md). This page is the reference detail behind it: how the
-suite is wired, what CI actually checks, and why the dependency pins look the way they do.
+To go from a clone to a passing test run, read [CONTRIBUTING.md](../CONTRIBUTING.md). This page
+explains how the tests, CI and scripts work.
 
-## Layout notes that will bite you
+## Running things
 
-- `gateway/` and `routing/` have **no `__init__.py`** — they are namespace packages.
-- There is no root `conftest.py` and `tests/` has no `__init__.py`, so pytest's prepend
-  import mode inserts `tests/` rather than the repo root on `sys.path`.
-- `pytest.ini` therefore sets `pythonpath = .`. Without it, a bare `pytest` fails at
-  `tests/conftest.py` with `ModuleNotFoundError: No module named 'core'`. It appeared to
-  work before only because `python -m pytest` silently prepends the current directory,
-  which `pytest` does not.
+| Task | Command |
+|---|---|
+| Install everything | `pip install -r requirements-dev.txt` |
+| Run the tests | `pytest` |
+| Run one file | `pytest tests/test_clients.py` |
+| Try the product without keys, Docker or Redis | `python scripts/demo.py`, then open the link it prints |
+| Run the gateway from source | `uvicorn gateway.main:app --reload`, with a `.env` that has the three required [settings](configuration.md#settings) |
+| Run the whole stack | `./setup.sh` |
+| Measure what the gateway adds to a request | `python scripts/benchmark.py` |
 
-## pytest configuration
+The dashboard in `vis/` is plain HTML, CSS and JavaScript. It has no build step and no dependencies.
 
-`pytest.ini`:
+## Scripts
 
-| Setting | Value | Effect |
+None of them is part of the image. Details are in [scripts/README.md](../scripts/README.md).
+
+| Script | What it does |
+|---|---|
+| `scripts/demo.py` | Starts the real gateway and dashboard on port 8080 against a mock provider, with an alias, two client tokens and a little traffic. The database is temporary and `.env` is not used |
+| `scripts/mock_provider.py` | A pretend OpenAI-compatible provider for local work. It can answer slowly (`--latency-ms`) or fail on purpose (`--error-rate`, `--rate-limit-rate`) |
+| `scripts/benchmark.py` | Sends the same requests to a mock provider directly and through the gateway, and prints the difference. Results depend on the machine, so measure on yours |
+| `scripts/token_exhaustion.py` | Uses up a real provider key on purpose, to watch the switch to the next key. It costs real money on a paid plan. Run it only against a gateway you own |
+| `scripts/verify-hardening.sh` | Checks that a running stack is still locked down |
+| `scripts/test-container.sh` | Checks that an image runs without root and can write its database. CI runs it |
+
+## Imports
+
+`gateway/` and `routing/` have no `__init__.py`. Python treats them as namespace packages. `pytest.ini`
+sets `pythonpath = .`, because a bare `pytest` would otherwise put `tests/` on the path and not the
+root, and fail with `No module named 'core'`. `pyrightconfig.json` does the same for editors. Pyright
+is not run in CI.
+
+## Tests
+
+A bare `pytest` needs no credentials, Redis or network.
+
+| Setting in `pytest.ini` | Value | Effect |
 |---|---|---|
-| `addopts` | `-m "not integration"` | The default run excludes tests needing live credentials or Redis |
-| `markers` | `integration` | Registered so an unknown-marker warning is a real signal |
-| `asyncio_mode` | `strict` | Async tests must be decorated `@pytest.mark.asyncio` |
+| `addopts` | `-m "not integration"` | Leaves out tests that need live credentials |
+| `asyncio_mode` | `strict` | Async tests need `@pytest.mark.asyncio` |
 | `testpaths` | `tests` | |
 | `pythonpath` | `.` | See above |
 
-### The two tiers
+Tests marked `integration` call Google's real embedding API. Run them with
+`pytest -m integration`, a `GOOGLE_API_KEY` and `redis-server` installed. Without the key they skip themselves. CI only checks
+that they can be collected, because pull requests from forks get no secrets.
 
-| Tier | Marker | Needs | Default | CI |
-|---|---|---|---|---|
-| Unit / API | none | nothing | runs | runs |
-| Integration | `integration` | live `GOOGLE_API_KEY` and reachable Redis | skipped | not run |
+`tests/test_cache.py` starts a real `redis-server` on a private port. If the program is not installed,
+those tests are skipped, so check the summary for skips before you rely on them.
 
-A bare `pytest` is green on a fresh clone with nothing configured — that is the first
-command a new contributor runs, and it must not fail for reasons they did not cause.
-
-CI cannot run the integration tier either: pull requests from forks never receive
-repository secrets, and a permanently red check trains everyone to ignore checks. It does
-run `pytest -m integration --collect-only -q`, so a syntax error or a bad marker in that
-tier still fails the build rather than hiding.
-
-Integration tests also `skipif` themselves when prerequisites are absent, so
-`pytest -m integration` on an unconfigured machine reports a skip rather than a failure.
-
-## The conftest bootstrap
-
-`tests/conftest.py`. **Ordering is load-bearing**, because of two module-level side effects:
-
-```
-core/config.py    settings = Settings()                       <- reads env at import
-gateway/auth.py   _parse_tokens(); validate_auth_config()      <- raises if tokens unset
-```
-
-pytest imports `conftest.py` before any test module, so every variable the app needs is set
-at the top of the file — above any import that reaches `core.config`. The imports below that
-line carry `# noqa: E402` for exactly this reason.
-
-Bootstrapped values: a tempdir `SQLITE_DB_PATH`, a freshly generated `ENCRYPTION_KEY`, empty
-provider keys, a default `REDIS_URL`, one admin token, and **two** comma-separated client
-tokens — so the rotation path is exercised against the real app config rather than only in
-the `_parse_tokens` unit tests. All use `setdefault`, so an externally exported value wins.
-
-If `ADMIN_TOKENS` / `CLIENT_TOKENS` were unset here, `validate_auth_config()` would raise and
-the whole suite would fail to collect. That is the fail-closed behaviour working, not a
-broken test setup.
-
-### Fixtures
-
-| Fixture | Scope | Purpose |
-|---|---|---|
-| `_close_db_at_session_end` | session, autouse | Closes the shared aiosqlite connection once at the end, reaping its worker thread so pytest does not hang at exit |
-| `clean_db` | function | Truncates the tables between tests. Deliberately does **not** close the singleton connection |
-| `mock_upstream` | function | Replaces only the network under every provider adapter; adapter, router and gateway run for real |
-| `stub_router` | function | Monkeypatches the router so tests never make real HTTP calls |
-| `admin_client` | function | `AsyncClient` over `ASGITransport` with the admin token attached |
-| `client_scope_client` | function | Same with a client-scope token |
-| `raw_client` | function | **No** auth header — the point of the whole arrangement. If every client carried credentials, no test could prove an unauthenticated request is rejected |
-
-Note that `ASGITransport` does not run the FastAPI lifespan. That is why
-`validate_auth_config()` runs at import rather than in the lifespan: a lifespan check would
-be untestable by this suite.
-
-## Test suite map
-
-| File | Covers |
-|---|---|
-| `conftest.py` | Bootstrap and fixtures (above) |
-| `test_auth.py` | Token parsing, fail-closed validation, bearer extraction, the full scope matrix, `WWW-Authenticate` |
-| `test_semantic_cache.py` | The 0.9 threshold admit/reject boundary, disabled-embeddings bypass, similarity header semantics, plus one live `integration` test |
-| `test_token_exhaustion.py` | The `scripts/token_exhaustion.py` load generator itself |
-| `test_usage_tracking.py` | Minute buckets, aggregation windows, cleanup |
-| `test_key_manager.py` | Encryption round-trip, masking, header and duration parsing, selection order, exhaustion, sweeper |
-| `test_chat_parameters.py` | Tools, content parts, parameter forwarding, the Anthropic translation, cache bypass |
-| `test_routing.py` | Key pick, token metrics by provider and key, 429 switch, all-keys-exhausted |
-| `test_admin_api.py` | Admin CRUD, `/health`, and that `app.version` tracks the `VERSION` file |
-| `test_provider_routing.py` | Per-request provider selection |
-| `test_custom_providers.py` | Adding, using and deleting custom providers, name and URL validation |
-| `test_docs.py` | That the docs name every route, setting, metric and test file, and that relative links resolve |
-| `test_streaming.py` | Chunk relay and translation, usage, failover before the first chunk, errors after it, client disconnects |
-
-`test_semantic_cache.py` is the worked example of the two-tier pattern: unit tests patch
-`RedisCache._get_embedding` with fixed vectors to exercise the cosine gate deterministically,
-while the integration test verifies the real embedding API still agrees with that gate.
-
-If you add a test that needs credentials or a live service, mark it and skip it:
+If you add a test that needs a live service, mark it and let it skip:
 
 ```python
 @pytest.mark.integration
@@ -113,83 +64,102 @@ async def test_something_real():
     ...
 ```
 
-### Coverage
+### Setup in `tests/conftest.py`
 
-Measured at 88% overall on 2026-12-27. Every provider adapter and the router are at 90% or more. The thinnest
-file is `gateway/main.py` at 70%, mostly the startup flow and background tasks. For anything
-that calls a provider, use the `mock_upstream` fixture: it replaces only the network, so the
-adapter, router and gateway all run for real.
+**The order of that file matters.** `core/config.py` reads the environment when it is imported, and
+`gateway/auth.py` raises if there are no tokens. pytest imports `conftest.py` first, so it sets every
+variable before it imports anything from the gateway: a temporary database, a new `ENCRYPTION_KEY`,
+empty provider keys, one admin token and two client tokens. `REDIS_URL` always points at a port where
+nothing listens, so the tests can never touch your own Redis.
+
+| Fixture | Purpose |
+|---|---|
+| `clean_db` | Creates the schema, empties `api_keys`, `provider_config` and `model_routes`, and resets the circuit breakers. It does not close the shared connection |
+| `mock_upstream` | Replaces only the network under the provider adapters. Adapters, router and gateway run for real. Use it for anything that calls a provider |
+| `stub_router` | Makes the router raise at once, to test only whether a request got past the token check |
+| `admin_client` | HTTP client with the admin token |
+| `client_scope_client` | HTTP client with a client token |
+| `raw_client` | HTTP client without a token, to prove that such requests are refused |
+| `_close_db_at_session_end` | Closes the database at the end, or pytest would not exit |
+
+The HTTP clients do not run FastAPI's startup and shutdown.
+
+### Test files
+
+| File | Covers |
+|---|---|
+| `test_abuse.py` | What a hostile or careless caller must not be able to do: dodge a budget, steer a provider, send huge bodies, read keys from errors |
+| `test_admin_api.py` | Keys, providers and stats in the admin API, `/health`, and that the version comes from `VERSION` |
+| `test_alerts.py` | What triggers an alert, how often it is sent, that it holds no secrets, and the test route |
+| `test_analytics.py` | Request log, prices, costs, retention, analytics, and that the Grafana dashboard is valid |
+| `test_auth.py` | Token parsing, refusal to start without tokens, which token opens which route, no CORS headers |
+| `test_cache.py` | The cache over HTTP and against a real Redis: exact and semantic hits, streams, `Cache-Control`, a dead Redis |
+| `test_chat_parameters.py` | Tools, content parts and other parameters reach each provider, and tool calls come back |
+| `test_clients.py` | Client tokens: storage, expiry, revoking, rate limits, budgets, allowed models |
+| `test_config.py` | Valid ranges of settings, and warnings about unknown names |
+| `test_custom_providers.py` | Adding, using and deleting providers, and that stored keys cannot be sent to a new URL |
+| `test_dashboard.py` | That the dashboard never inserts untrusted text as HTML, and that its image holds every file it loads |
+| `test_docs.py` | That these pages list every admin route, setting, metric and test file, and that relative links work |
+| `test_key_manager.py` | Encryption, masking, quota headers, durations, and the order in which keys are tried |
+| `test_messages.py` | `/v1/messages` translated for OpenAI-compatible providers |
+| `test_models.py` | `/v1/models` and `/v1/embeddings` |
+| `test_native_messages.py` | `/v1/messages` passed through to Anthropic, and aliases that mix Anthropic with others |
+| `test_ops.py` | `/ready`, startup and shutdown, JSON logs, the container entrypoint, the mock provider |
+| `test_provider_routing.py` | Choosing a provider with the `provider` field |
+| `test_responses.py` | `/v1/responses` |
+| `test_routes.py` | Aliases, fallback between targets, circuit breakers |
+| `test_routing.py` | Choosing and switching keys within one provider |
+| `test_semantic_cache.py` | What the cache may answer with, checked with fake embeddings and a fake Redis |
+| `test_streaming.py` | Streaming, failures before and after the first chunk, clients that disconnect |
+| `test_token_exhaustion.py` | The script `scripts/token_exhaustion.py` |
+| `test_usage_tracking.py` | Requests and tokens per key and minute |
+
+No test calls a real completion API. That a provider behaves as the mocks do is not covered here.
 
 ## CI
 
-`.github/workflows/ci.yml`, on push to `main` and on every pull request.
-`permissions: contents: read` — nothing here writes to the repo. Concurrency group per ref
-with `cancel-in-progress`.
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`. It has read access only.
 
-### `test`
+**`test`** runs on Python 3.11, which the image uses, and on 3.12:
 
-Matrix over Python **3.11** (matches the Dockerfile base, so it is what actually ships) and
-**3.12** (catches forward-compatibility breaks early). Installs from `requirements-dev.txt`
-rather than an inline package list, which makes the job a regression test for the
-requirements split itself: if the split breaks a fresh contributor install, it breaks here
-first. Runs `pytest -v`, then the integration collect-only check.
+1. Install from `requirements-dev.txt`, run `pytest -v`, and collect the integration tests.
+2. Check that the Python files compile and the shell scripts parse.
+3. Run `scripts/benchmark.py` with few requests. A failed request fails the step. The speed is not
+   judged.
 
-### `docs-drift`
+**`docs-drift`** checks `README.md`:
 
-Four checks. `README.md` is canonical; `site/docs.html` duplicates several of its sections
-and the two have drifted before, so this is enforcement rather than an HTML comment saying
-"README is canonical".
+1. It has no unresolved placeholder.
+2. Its clone URL is the one in `site/docs.html`.
+3. The version in `VERSION` appears in `README.md`, `site/docs.html` and `CHANGELOG.md`.
+4. Every path in its "Project Structure" exists.
 
-1. README contains no unresolved placeholder (`<your-org>`, `YOUR_ORG`, `TODO:`, `FIXME:`).
-2. The clone URL agrees between `README.md` and `site/docs.html`.
-3. The `VERSION` string appears in `README.md`, `site/docs.html`, and `CHANGELOG.md`.
-4. Every path named in the README's "Project Structure" fenced block actually exists.
+The lists on the pages in `docs/` are checked by `tests/test_docs.py`, in the `test` job.
 
-**These checks do not scan `docs/`.** `tests/test_docs.py`, in the `test` job, does: it compares
-routes, settings, metrics and test files with the code. Neither looks at version strings or clone
-URLs in this directory, so the pages here avoid them deliberately. Note also that check 4 is one-directional: it verifies claimed paths exist, not
-that existing paths are claimed, so adding a directory without mentioning it in the README
-is safe.
+**`docker`** builds the image and checks that:
 
-### `docker`
+1. It holds neither pytest nor a `.env`.
+2. It runs without root on new and existing volumes (`scripts/test-container.sh`).
+3. The gateway starts with Compose and passes `scripts/verify-hardening.sh`.
 
-Builds the image, then asserts no `pytest` and no `/app/.env` inside it. See
-[deployment.md](deployment.md).
+## When you change something
 
-## Dependency policy
+| Change | Also update |
+|---|---|
+| A setting | `core/config.py`, `.env.example`, `docker-compose.yml`, [configuration.md](configuration.md), `README.md`, `site/docs.html` |
+| An admin route | [api-reference.md](api-reference.md), `README.md`, `site/docs.html` |
+| A metric | [observability.md](observability.md), `README.md`, `site/docs.html` |
+| A test file | The table above, `README.md`, `site/docs.html` |
+| A table column | `SCHEMA_SQL` and `ADDED_COLUMNS` in `core/database.py`, [data-model.md](data-model.md) |
 
-Versions in `requirements.txt` are pinned **exactly**. This is deployable application code,
-not a library, so reproducibility beats flexibility: a contributor's install resolves to the
-same versions CI tested against. Dependabot proposes the upgrades — pip weekly with minor
-and patch grouped, github-actions weekly, docker monthly.
+Except for the last row and `docker-compose.yml`, `tests/test_docs.py` or `tests/test_config.py` fails
+if you forget one.
 
-`requirements-dev.txt` is `-r requirements.txt` plus `pytest` and `pytest-asyncio`. It is
-the only file a contributor needs.
+## Dependencies
 
-### The numpy ceiling
+`requirements.txt` pins exact versions, so that every install gets what CI tested. Dependabot proposes
+updates. `requirements-dev.txt` adds `pytest` and `pytest-asyncio`. The image installs only
+`requirements.txt`.
 
-```
-numpy==2.4.6
-```
-
-numpy 2.5.0 raised its Python floor to `>=3.12`. The CI matrix tests 3.11 and the Dockerfile
-ships `3.11-slim`, so 2.4.x is the last usable line. Dependabot will keep proposing 2.5.x
-and it cannot install here. **Lift this pin only together with the Python floor in
-`ci.yml` and the `Dockerfile`.**
-
-## Type checking
-
-`pyrightconfig.json` sets a single execution environment rooted at `.` — enough to make
-Pyright resolve the namespace-package imports the same way `pythonpath = .` does for pytest.
-Pyright is not run in CI; it exists for editor integration.
-
-## Operator scripts
-
-Neither runs as part of the gateway, and neither is in the Docker image. Both are documented
-in full in [scripts/README.md](../scripts/README.md).
-
-- `scripts/verify-hardening.sh` — asserts deployment hardening against a running stack.
-- `scripts/token_exhaustion.py` — a load generator that drives **your own** gateway hard
-  enough to exhaust a provider key, so you can watch rotation happen. It costs real money on
-  a paid plan and leaves keys exhausted until their window resets. Only point it at a
-  gateway you own.
+**numpy stays at 2.4.x** as long as Python 3.11 is supported, because numpy 2.5 needs Python 3.12. Raise
+it only together with the Python version in `ci.yml` and the `Dockerfile`.

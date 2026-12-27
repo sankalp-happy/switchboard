@@ -52,7 +52,84 @@ CREATE TABLE IF NOT EXISTS key_usage_buckets (
 
 CREATE INDEX IF NOT EXISTS idx_usage_bucket_minute
     ON key_usage_buckets(bucket_minute);
+
+-- Tokens handed to API callers. Only a hash is stored; the token is shown once.
+CREATE TABLE IF NOT EXISTS client_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_prefix TEXT NOT NULL,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    rpm_limit INTEGER,                      -- NULL = unlimited, here and below
+    tpm_limit INTEGER,
+    budget_usd REAL,
+    budget_period TEXT NOT NULL DEFAULT 'month',  -- 'day' or 'month', UTC
+    allowed_models TEXT NOT NULL DEFAULT '[]',    -- JSON list; empty = all
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT
+);
+
+-- An alias clients use as `model`, and the providers/models that can serve it.
+CREATE TABLE IF NOT EXISTS model_routes (
+    alias TEXT PRIMARY KEY,
+    strategy TEXT NOT NULL DEFAULT 'priority',    -- 'priority' or 'weighted'
+    targets TEXT NOT NULL,                        -- JSON [{provider, model, weight}]
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS model_prices (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_per_mtok REAL NOT NULL,                 -- USD per million tokens
+    output_per_mtok REAL NOT NULL,
+    cached_input_per_mtok REAL,                   -- NULL = same as input, here and below
+    cache_write_per_mtok REAL,
+    PRIMARY KEY (provider, model)
+);
+
+-- One row per request that was well-formed and had a valid token. Never holds prompt or response text.
+CREATE TABLE IF NOT EXISTS request_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,                     -- UTC, 2026-01-31T12:00:00.000Z
+    request_id TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    caller_id TEXT NOT NULL,
+    caller_name TEXT NOT NULL,
+    client_key_id INTEGER,
+    model TEXT NOT NULL,                          -- as the caller asked for it
+    provider TEXT,                                -- who answered, and with what
+    provider_model TEXT,
+    key_id INTEGER,
+    status TEXT NOT NULL,                         -- success | error | cancelled | rejected
+    http_status INTEGER NOT NULL,
+    stream INTEGER NOT NULL,
+    cache TEXT NOT NULL,                          -- HIT | MISS | BYPASS
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,     -- including the next two
+    cached_tokens INTEGER NOT NULL DEFAULT 0,     -- read from the provider's prompt cache
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_estimated INTEGER NOT NULL DEFAULT 0,   -- 1 = the provider never reported it
+    cost_usd REAL,                                -- NULL = no price known
+    saved_usd REAL,                               -- what a cache hit would have cost
+    latency_ms REAL NOT NULL,
+    ttft_ms REAL,                                 -- streams: time to first chunk
+    attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_request_log_created ON request_log(created_at);
+CREATE INDEX IF NOT EXISTS idx_request_log_client ON request_log(client_key_id, created_at, cost_usd);
 """
+
+# Columns that databases created by an earlier version do not have yet.
+ADDED_COLUMNS = [
+    ("api_keys", "rate_limit_resets_at", "TEXT"),
+    ("model_prices", "cached_input_per_mtok", "REAL"),
+    ("model_prices", "cache_write_per_mtok", "REAL"),
+    ("request_log", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("request_log", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("request_log", "usage_estimated", "INTEGER NOT NULL DEFAULT 0"),
+]
 
 # ---------------------------------------------------------------------------
 # Singleton connection — avoids "database is locked" under concurrency
@@ -76,10 +153,21 @@ async def get_db() -> aiosqlite.Connection:
         db = await aiosqlite.connect(DB_PATH)
         db.row_factory = aiosqlite.Row
         await db.execute("PRAGMA journal_mode=WAL")
+        # Safe with WAL: a power cut can lose the last moments, never corrupt the file. The
+        # default syncs to disk on every commit, several times per request.
+        await db.execute("PRAGMA synchronous=NORMAL")
         await db.execute("PRAGMA busy_timeout=5000")  # wait up to 5s instead of failing
         await db.execute("PRAGMA foreign_keys=ON")
         _db_conn = db
         return _db_conn
+
+
+async def close_db() -> None:
+    """Without this the connection's thread keeps the process alive after shutdown."""
+    global _db_conn
+    db, _db_conn = _db_conn, None
+    if db is not None:
+        await db.close()
 
 
 async def init_db():
@@ -90,12 +178,12 @@ async def init_db():
     await db.commit()
 
     # --- lightweight migrations ---
-    cursor = await db.execute("PRAGMA table_info(api_keys)")
-    cols = {row[1] for row in await cursor.fetchall()}
-    if "rate_limit_resets_at" not in cols:
-        await db.execute("ALTER TABLE api_keys ADD COLUMN rate_limit_resets_at TEXT")
-        await db.commit()
-        logger.info("Migrated: added rate_limit_resets_at column")
+    for table, column, definition in ADDED_COLUMNS:
+        cursor = await db.execute(f"PRAGMA table_info({table})")
+        if column not in {row[1] for row in await cursor.fetchall()}:
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            await db.commit()
+            logger.info("Migrated: added column %s.%s", table, column)
 
     logger.info("Database schema initialized successfully.")
 

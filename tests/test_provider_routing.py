@@ -31,6 +31,7 @@ from core.schemas import (
     Usage,
     ProviderResult,
 )
+from gateway.errors import GatewayError
 from routing.router import Router
 
 
@@ -78,11 +79,8 @@ async def setup_db():
 async def test_router_routes_to_requested_provider():
     MockProvider = MagicMock()
     with patch.dict("routing.router.BUILT_IN_PROVIDERS", google=MockProvider), patch(
-        "routing.router.key_manager.get_available_key",
-        new=AsyncMock(return_value=("test_google_key", 1)),
-    ), patch(
-        "routing.router.key_manager.get_all_keys",
-        new=AsyncMock(return_value=[("test_google_key", 1)]),
+        "routing.router.key_manager.get_keys",
+        new=AsyncMock(return_value=iter([("test_google_key", 1)])),
     ):
         router = Router()
         mock_result = _make_provider_result("google")
@@ -99,5 +97,6 @@ async def test_router_routes_to_requested_provider():
 @pytest.mark.asyncio
 async def test_router_rejects_unknown_provider():
     router = Router()
-    with pytest.raises(ValueError, match="Unknown provider"):
-        await router.route_request(_make_request(provider="unknown"))
+    with pytest.raises(GatewayError, match="Unknown provider") as caught:
+        await router.prepare(_make_request(provider="unknown"))
+    assert caught.value.status == 400

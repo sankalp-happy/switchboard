@@ -189,16 +189,41 @@ async def test_anthropic_stream_is_translated(client_scope_client, serve):
 
 
 @pytest.mark.asyncio
-async def test_stream_bypasses_the_cache(client_scope_client, serve, monkeypatch):
-    lookup, store = AsyncMock(), AsyncMock()
-    monkeypatch.setattr(gateway_main.cache, "get_cached_response", lookup)
-    monkeypatch.setattr(gateway_main.cache, "set_cached_response", store)
+async def test_stream_is_served_when_the_cache_breaks(client_scope_client, serve, monkeypatch):
+    broken = AsyncMock(side_effect=RuntimeError("cache bug"))
+    monkeypatch.setattr(gateway_main.cache, "get_cached_response", broken)
+    monkeypatch.setattr(gateway_main.cache, "set_cached_response", broken)
     await key_manager.add_key("groq", "k")
     serve(Upstream(HELLO, STOP))
-    resp, _ = await _post(client_scope_client)
-    assert resp.headers["X-Cache"] == "MISS"
-    lookup.assert_not_awaited()
-    store.assert_not_awaited()
+    resp, events = await _post(client_scope_client)
+    assert events == [HELLO, STOP, "[DONE]"]
+    assert resp.headers["X-Cache"] == "BYPASS"
+    assert broken.await_count == 2  # looked up, and stored once finished
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["ends", "stays_open", "breaks"])
+async def test_what_follows_done_does_not_matter(client_scope_client, serve, ending):
+    """The body is read to its end so the connection can be reused, but not at any price."""
+    class AfterDone(Upstream):
+        read_to_end = False
+
+        async def __aiter__(self):
+            async for raw in super().__aiter__():
+                yield raw
+            if ending == "stays_open":
+                await asyncio.Event().wait()
+            if ending == "breaks":
+                raise httpx.ReadError("reset")
+            self.read_to_end = True
+
+    await key_manager.add_key("groq", "k")
+    upstream = AfterDone(HELLO, STOP)
+    serve(upstream)
+    _, events = await asyncio.wait_for(_post(client_scope_client), timeout=5)
+    assert events == [HELLO, STOP, "[DONE]"]
+    assert upstream.closed
+    assert upstream.read_to_end == (ending == "ends")
 
 
 # --- failures before the first chunk ------------------------------------------
@@ -207,9 +232,9 @@ async def test_stream_bypasses_the_cache(client_scope_client, serve, monkeypatch
 @pytest.mark.parametrize("failure", [
     httpx.Response(503),
     Upstream({"error": {"message": "overloaded"}}),
-    Upstream(httpx.ReadError("reset")),
+    Upstream(httpx.ReadTimeout("silent")),
     Upstream(),
-], ids=["http_503", "error_event", "connection_reset", "empty_stream"])
+], ids=["http_503", "error_event", "timeout", "empty_stream"])
 async def test_fails_over_before_the_first_chunk(client_scope_client, serve, failure):
     await key_manager.add_key("groq", "key-a")
     await key_manager.add_key("groq", "key-b")

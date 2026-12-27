@@ -7,64 +7,118 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Behaviour changes to know before upgrading
+
+- **The cache is on without a Google key.** If Redis is reachable, identical requests are now
+  answered from it for an hour. Before, nothing was cached without `GOOGLE_API_KEY`. Set
+  `CACHE_TTL_SECONDS=0` to turn the cache off.
+- **The cache is separate for each caller**, so different tokens no longer share answers and the hit
+  rate can fall. Streams are cached too. Entries from older versions are ignored and expire within
+  an hour.
+- **`X-Cache` has a third value, `BYPASS`**, for requests that do not use the cache.
+  `switchboard_cache_misses_total` no longer counts them, so hit rates calculated from it change.
+- **A model name that starts with a provider's name and a slash goes to that provider.** With
+  OpenRouter as the default provider, for example, `google/some-model` now goes to Google. Send
+  `provider` in the request to avoid this.
+- **Failures have other status codes.** An unknown provider is 400, no usable key is 503, and rate
+  limits on every key are 429 with `Retry-After`. All three were 502.
+- **Every `/v1` error has the shape its client library expects**: `{"error": {"message", "type"}}`
+  instead of `{"detail"}`, or Anthropic's shape on `/v1/messages`. A malformed body is now 400, as at
+  OpenAI, instead of 422. `/admin` errors still have `{"detail"}`.
+- **Settings are checked at startup.** A value out of range stops the gateway. A name in `.env` that
+  is not a setting causes a warning.
+- **The gateway container no longer runs as root.** The server runs as user 10001. The entrypoint
+  changes the owner of files in `/app/data`, also in existing volumes.
+- **Request metadata is stored in SQLite for 90 days**: client, model, tokens, cost and timing,
+  never prompts or answers. `REQUEST_LOG_RETENTION_DAYS` changes the period; the minimum is 31.
+- **Redis is limited to 512 MB** in Compose and drops the least used entries when it is full.
+- **Request bodies over 32 MB are refused** with 413, and model names over 200 characters with 400.
+- **A 400 from Google that says the API key is not valid disables that key**, as a 401 does.
+
+Not changed: `/metrics` still needs an admin token, and the names and labels of existing metrics are
+the same. `ADMIN_TOKENS` and `CLIENT_TOKENS` work as before. The database is updated at startup.
+
 ### Added
 
-- **Custom providers.** `POST /admin/providers`, or the dashboard's Key Management tab, adds
-  any OpenAI-compatible service by name and base URL, with no restart. Keys, failover,
-  streaming and metrics work as for the built-in three. `DELETE /admin/providers/{name}`
-  removes one along with its keys.
-- **Streaming.** `stream: true` returns server-sent events in the OpenAI chunk format for all
-  three providers; in 0.2.0 it was silently ignored. Keys fail over until the first chunk is
-  sent. After that a failure, or a stream that ends without a finish reason, reaches the
-  client as an `error` event with no `[DONE]`, so a cut-off answer never looks complete.
-  When the client disconnects, the request to the provider is closed. Streams bypass the
-  semantic cache and are counted in metrics and per-key usage.
-- **Tool calling, on all three providers.** `tools`, `tool_choice`, `tool_calls`, `tool`
-  messages and null `content` are accepted, and tool calls are returned. Anthropic requests
-  and responses are translated both ways.
-- **Content parts**, including images.
-- **`tests/test_docs.py`** fails when the docs miss or invent a route, setting, metric or test
-  file, or contain a broken relative link.
-- **Every other chat parameter reaches the provider**, `max_tokens` included. The Anthropic
-  adapter returns HTTP 400 for a parameter it cannot translate. Previously anything
-  SwitchBoard did not know was silently dropped.
+- **Client tokens** (`/admin/clients`), each with an optional expiry date, limits on requests and
+  tokens per minute, a daily or monthly budget and a list of allowed models. Changes apply from the
+  next request on. Only a hash of the token is stored.
+- **Model aliases** (`/admin/routes`). An alias has a list of providers and models to try, in order
+  or by weight.
+- **Circuit breakers.** A provider that keeps failing is tried last for a while. `GET /admin/health`
+  shows the state. Settings: `BREAKER_FAILURES` and `BREAKER_COOLDOWN_SECONDS`.
+- **Anthropic's Messages API**: `POST /v1/messages` and `/v1/messages/count_tokens`, for the
+  Anthropic SDKs and Claude Code. Requests to Anthropic are passed through unchanged, and other
+  providers get a translation.
+- **OpenAI's Responses API**: `POST /v1/responses`, translated for every provider. It stores nothing.
+- **`GET /v1/models`, `GET /v1/models/{id}` and `POST /v1/embeddings`.**
+- **`provider/model` as a model name**, instead of the extra `provider` field.
+- **Exact matches in the cache**, which need no Google key, cached streams, the `X-Cache-Type`
+  header, and `Cache-Control: no-cache` and `no-store` on requests. `GET` and `DELETE /admin/cache`
+  show and empty it. Settings: `CACHE_TTL_SECONDS` and `CACHE_SIMILARITY_THRESHOLD`.
+- **Request log, costs and reports**: `/admin/requests`, `/admin/analytics` and `/admin/prices`,
+  with list prices for some models to start from. Prompt-cache tokens are priced separately.
+- **`X-Request-ID`** on every answer that reached the request log. Callers can send their own.
+- **Webhook alerts** for refused keys, providers that go down or recover, and budgets that run out.
+  Setting: `ALERT_WEBHOOK_URL`. `POST /admin/alerts/test` sends a test message.
+- **Five metrics**: requests, cost, time to first token, fallbacks and open circuit breakers, with
+  panels in the Grafana dashboard.
+- **`GET /ready`**, which is 503 unless the database answers. The container's health check uses it.
+- **JSON logs** with `LOG_FORMAT=json`.
+- **Scripts**: `demo.py` shows the whole product without keys or Docker, `mock_provider.py` is a
+  pretend provider, `benchmark.py` measures what the gateway adds to a request, and
+  `test-container.sh` checks the image.
+- **Custom providers** (`/admin/providers`). Any OpenAI-compatible service can be added by name and
+  base URL, without a restart.
+- **Streaming.** `stream: true` returns server-sent events for every provider; in 0.2.0 it was
+  ignored. A stream that fails part-way ends with an `error` event and no `[DONE]`.
+- **Tool calling and content parts**, including images, for every provider.
+- **Every other chat parameter reaches the provider**, `max_tokens` included. For Claude, a
+  parameter that cannot be translated is refused with 400. Before, unknown ones were dropped.
 
 ### Changed
 
-- **The dashboard's Test Query tab can use any provider and model.** It offered three fixed
-  Groq models, and always sent `temperature: 0.7`, which current Claude models reject.
-- **`POST /admin/keys` returns 400 for a provider that does not exist.** It used to store the
-  key, and every request to that provider then failed. The dashboard offered two such
-  providers, OpenAI and Local; its list now comes from the gateway.
-- **`GET /admin/providers` lists every provider**, including those without keys, with the
-  `base_url` of custom ones.
-- **An unknown `SWITCHBOARD_PROVIDER` is logged at startup** instead of stopping the gateway,
-  since it may name a custom provider that is yet to be added.
+- **The dashboard is new**, with tabs for Overview, Requests, Clients, Routes, Provider keys, Prices
+  and Playground.
+- **Semantic matching compares only the last user message.** Everything before it, and any numbers
+  in it, must be identical.
+- **Failover goes further.** After 402, 403, 404 or 413 the alias's next target is tried. Quota
+  headers from Anthropic are used, and keys that have no requests left are tried last.
+- **Connections to providers are reused** between requests.
+- **`/health` asks Redis each time**, instead of reporting what was found at startup.
+- **SQLite no longer waits for the disk on every write.** A power cut can lose the last moments of
+  data, but does not damage the file.
+- **`POST /admin/keys` returns 400 for a provider that does not exist.** It used to store the key.
+- **`GET /admin/providers` lists every provider**, including those without keys.
+- **An unknown `SWITCHBOARD_PROVIDER` is logged at startup** instead of stopping the gateway, since
+  it may name a provider that is yet to be added.
 - **`temperature` no longer defaults to 0.7.** Unset now means the provider's default.
-  Anthropic requests used to be sent 0.7, which current Claude models reject.
-- **A provider's 4xx response is passed on** with its status and message, in the OpenAI
-  error shape, instead of as a generic 502.
-- **Upstream read timeout raised from 30 to 120 seconds**, because completions are no longer
-  capped at 1024 tokens on Anthropic. The latency histogram gained 60s and 120s buckets.
-- **Groq and Google share one adapter**, `providers/openai_compat.py`.
+- **A provider's 4xx answer is passed on** with its status and message, instead of as a 502.
+- **The read timeout for providers is 120 seconds**, up from 30. The latency histogram gained
+  buckets for 60 and 120 seconds.
 
 ### Fixed
 
-- **Anthropic replies are no longer cut off at 1024 tokens or reduced to their first content
-  block.** The limit is the caller's `max_tokens`, or 8192 when unset.
+- **Claude's replies are no longer cut off at 1024 tokens or reduced to their first content block.**
+  The limit is the caller's `max_tokens`, or 8192 when unset.
+- **Failover no longer skips a healthy key.** Every enabled key is tried once, the best one first.
+- **The cache no longer returns another model's answer.** Model, provider and all parameters must
+  match.
+- **Only complete answers are cached.** One that was cut off by a token limit is not.
+- **A key that cannot be decrypted is skipped** instead of failing the request.
+- **A request sent on a connection the provider had just closed is retried** once with the same key.
+- **A 429's `Retry-After` is respected** when deciding when to use the key again.
+- **Documentation corrected against the code**, and `tests/test_docs.py` fails when the two disagree
+  on routes, settings, metrics, test files or links.
 
-- **Documentation corrected against the code.** The docs site said the gateway had no
-  authentication and no license, its examples sent no token, and the manual setup steps left out
-  four required secrets. All pages now say that `ANTHROPIC_API_KEY` in `.env` has no effect on
-  requests.
-- **Failover no longer skips a healthy key.** When the best key was not the first one in
-  the database, the first key was never tried, and the request failed with a key still
-  available. The router now tries the best key first and then every other enabled key
-  exactly once.
-- **The semantic cache no longer returns another model's answer.** A hit now requires the
-  same model, the same provider and the same request parameters. Previously any prompt that
-  was similar enough matched, whichever model had answered it. Existing cache entries do
-  not record this information, so they count as misses until they expire.
+### Security
+
+- **One caller can no longer receive an answer cached for another.**
+- **The gateway process has no root privileges**, and Compose drops the container's other
+  capabilities.
+- **Errors no longer show provider keys or provider URLs** to callers.
+- **Oversized bodies and unknown HTTP methods are refused** before the token is checked, so callers
+  without a token cannot fill the memory or create new metric series.
 
 ## [0.2.0] — 2026-08-22
 

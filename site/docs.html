@@ -1,8 +1,6 @@
 <!DOCTYPE html>
 <!--
-  README.md is canonical. This page duplicates several of its sections (Prerequisites,
-  Quickstart, Local development, Usage, Configuration, Admin API, Observability,
-  Architecture, Testing, Project structure) because a marketing site and a GitHub README
+  README.md is canonical. This page duplicates several of its sections because a marketing site and a GitHub README
   want different presentation for the same facts.
 
   Duplication means drift, and it has already happened once: the README shipped a literal
@@ -18,7 +16,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SwitchBoard documentation</title>
-<meta name="description" content="Install, configure and operate SwitchBoard: quickstart, environment variables, semantic cache tuning, key rotation, the admin API, and Prometheus + Grafana observability.">
+<meta name="description" content="Install, configure and operate SwitchBoard: quickstart, client tokens and budgets, routing and fallback, the response cache, analytics, the OpenAI and Anthropic APIs, settings, the admin API and metrics.">
 <meta name="color-scheme" content="light dark">
 <!-- Applied before first paint so a stored preference never flashes the
      other theme. Must stay inline and stay above the stylesheet. -->
@@ -67,15 +65,14 @@
     <div class="srail">
       <span class="srail__n">Operator's manual</span>
       <i class="srail__r" aria-hidden="true"></i>
-      <span class="srail__d">13 sections · v0.2.0</span>
+      <span class="srail__d">18 sections · v0.2.0</span>
     </div>
     <h1>Documentation</h1>
     <p class="lede">
       Everything below is taken from the repository's <span class="inline">main</span> branch:
       commands from <span class="inline">setup.sh</span>,
       variables from <span class="inline">.env.example</span>, metrics from
-      <span class="inline">core/metrics.py</span>. Where a value is hardcoded rather than
-      configurable, the file to edit is named.
+      <span class="inline">core/metrics.py</span>.
     </p>
   </div>
 </div>
@@ -92,6 +89,11 @@
       <li><a href="#manual">Manual setup</a></li>
       <li><a href="#local">Local development</a></li>
       <li><a href="#usage">Usage</a></li>
+      <li><a href="#apis">Other APIs</a></li>
+      <li><a href="#clients">Clients &amp; budgets</a></li>
+      <li><a href="#routing">Routing &amp; fallback</a></li>
+      <li><a href="#cache">Response cache</a></li>
+      <li><a href="#analytics">Analytics &amp; prices</a></li>
       <li><a href="#configuration">Configuration</a></li>
       <li><a href="#admin">Admin API</a></li>
       <li><a href="#observability">Observability</a></li>
@@ -109,19 +111,17 @@
     <section id="overview">
       <h2>Overview</h2>
       <p>
-        SwitchBoard is a self-hosted gateway that sits between your application and upstream LLM
-        providers. It exposes a single OpenAI-compatible endpoint,
-        <span class="inline">POST /v1/chat/completions</span>, and does three jobs behind it:
+        SwitchBoard is a self-hosted gateway that sits between your applications and LLM providers. Applications talk to it with an OpenAI or Anthropic client and a token you gave them. The provider keys stay in the gateway.
       </p>
       <ul>
-        <li><b>Semantic caching.</b> Prompts are embedded and matched against previous requests by cosine similarity, so a rephrased question is answered from Redis instead of the provider.</li>
-        <li><b>Multi-key routing.</b> Any number of API keys can be registered per provider. The router picks the key with the most remaining quota and fails over automatically on rate limits and auth errors.</li>
-        <li><b>Observability.</b> Cache hit rate, provider latency quantiles, key rotations and token throughput are exported to Prometheus and rendered by a Grafana dashboard that provisions itself.</li>
+        <li><b>One address, three API shapes.</b> <span class="inline">/v1/chat/completions</span> and <span class="inline">/v1/responses</span> for OpenAI clients, <span class="inline">/v1/messages</span> for Anthropic clients and Claude Code. Each one works with every provider. See <a href="#usage">Usage</a> and <a href="#apis">Other APIs</a>.</li>
+        <li><b>A token per application.</b> Each can have a rate limit, a budget, an expiry date and a list of models it may use. See <a href="#clients">Clients &amp; budgets</a>.</li>
+        <li><b>Failover.</b> Requests move to the next key when one is rate limited or refused, and a model alias can move them to another provider. See <a href="#routing">Routing &amp; fallback</a>.</li>
+        <li><b>A response cache.</b> Repeated questions are answered from Redis. With a Google key, rephrased ones can be too. See <a href="#cache">Response cache</a>.</li>
+        <li><b>Accounting.</b> Every request is logged with its tokens, cost, latency and outcome, but never its text. See <a href="#analytics">Analytics &amp; prices</a>.</li>
       </ul>
       <p>
-        Supported providers are <span class="inline">groq</span>,
-        <span class="inline">google</span> and <span class="inline">anthropic</span>, plus any
-        OpenAI-compatible service you <a href="#admin">add yourself</a>. There is no hosted version. You run the whole stack yourself from one Compose file.
+        The built-in providers are <span class="inline">groq</span>, <span class="inline">google</span> and <span class="inline">anthropic</span>. You can <a href="#admin-examples">add</a> any other service that has an OpenAI-compatible API. There is no hosted version: you run the whole stack from one Compose file.
       </p>
       <div class="note">
         <b>Version note:</b> the gateway reports <span class="inline">0.2.0</span> from
@@ -144,26 +144,24 @@
 
       <h3>Provider keys</h3>
       <p>
-        All provider keys are optional at install time; you can add them later from the control
-        panel or the admin API without restarting anything. Only
+        All provider keys are optional at install time; you can add them later from the
+        dashboard or the admin API without restarting anything. Only
         <span class="inline">GROQ_API_KEY</span> is copied from <span class="inline">.env</span> into
         the gateway's key store. To send completions to Google or Anthropic, add their keys in the
-        control panel, even if you gave them to <span class="inline">setup.sh</span>.
+        dashboard, even if you gave them to <span class="inline">setup.sh</span>.
       </p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Key</th><th scope="col">Used for</th><th scope="col">Obtain from</th></tr></thead>
           <tbody>
             <tr><td>Groq</td><td>Chat completions</td><td><a href="https://console.groq.com">console.groq.com</a></td></tr>
-            <tr><td>Google AI</td><td>Chat completions <em>and</em> semantic-cache embeddings</td><td><a href="https://aistudio.google.com">aistudio.google.com</a></td></tr>
+            <tr><td>Google AI</td><td>Chat completions, embeddings <em>and</em> the semantic cache</td><td><a href="https://aistudio.google.com">aistudio.google.com</a></td></tr>
             <tr><td>Anthropic</td><td>Chat completions</td><td><a href="https://console.anthropic.com">console.anthropic.com</a></td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>Without <code>GOOGLE_API_KEY</code></b> the gateway still starts and serves requests. It
-        simply runs with the semantic cache disabled and every response reports
-        <span class="inline">X-Cache: MISS</span>. The embedding client is the only thing that uses it.
+        <b>Without <span class="inline">GOOGLE_API_KEY</span></b> the cache answers only identical requests. Matching rephrased questions needs the key, because it uses Google's embeddings. Nothing else reads this setting.
       </div>
     </section>
 
@@ -260,8 +258,9 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
           <tbody>
             <tr><td>Gateway API</td><td><code>http://localhost:8000</code></td></tr>
             <tr><td>Health check</td><td><code>http://localhost:8000/health</code></td></tr>
+            <tr><td>Readiness check</td><td><code>http://localhost:8000/ready</code></td></tr>
             <tr><td>API docs (Swagger)</td><td><code>http://localhost:8000/docs</code></td></tr>
-            <tr><td>Control panel</td><td><code>http://localhost:3000</code></td></tr>
+            <tr><td>Dashboard</td><td><code>http://localhost:3000</code></td></tr>
             <tr><td>Prometheus</td><td><code>http://localhost:9090</code></td></tr>
             <tr><td>Grafana</td><td><code>http://localhost:3001</code></td></tr>
           </tbody>
@@ -272,6 +271,9 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
 <pre><code><span class="t-cmd">curl</span> http://localhost:8000/health
 <span class="t-com"># {"status":"ok","version":"0.2.0","cache":"ok"}</span></code></pre>
       </div>
+      <p>
+        <span class="inline">/health</span> answers 200 as long as the process runs, and its <span class="inline">cache</span> field says whether Redis can be reached. <span class="inline">/ready</span> answers 503 unless the database answers. Neither needs a token.
+      </p>
       <div class="note">
         <b>Grafana credentials</b> are <span class="inline">admin</span> plus the password
         <span class="inline">setup.sh</span> generates into <span class="inline">.env</span> as
@@ -279,6 +281,20 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
         viewing is disabled, and <span class="inline">docker compose up</span> refuses to start
         if the password is unset.
       </div>
+
+      <h3 id="demo">Try it without Docker or keys</h3>
+      <p>
+        <span class="inline">scripts/demo.py</span> runs the real gateway and dashboard against a mock provider on your machine. It creates an alias with a broken first target and two client tokens, and keeps sending a little traffic, so every page of the dashboard has data. The database is temporary and your <span class="inline">.env</span> is not used.
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-com"># in a virtual environment, see Local development</span>
+pip install -r requirements-dev.txt
+<span class="t-cmd">python</span> scripts/demo.py</code></pre>
+      </div>
+      <p>
+        It prints the dashboard's address, <span class="inline">http://127.0.0.1:8080</span> by default, and an admin token. Without Redis the cache is off; set <span class="inline">REDIS_URL</span> to see cache hits.
+      </p>
     </section>
 
     <hr>
@@ -372,12 +388,9 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
     <!-- USAGE -->
     <section id="usage">
       <h2>Usage</h2>
-
       <h3 id="usage-curl">Chat completions</h3>
       <p>
-        The endpoint mirrors the OpenAI request shape. <span class="inline">provider</span> is the
-        one addition, a SwitchBoard extension that pins this single call to a vendor. Authenticate with
-        one of your <span class="inline">CLIENT_TOKENS</span>; <span class="inline">setup.sh</span> prints it.
+        The endpoint takes and returns the shapes of OpenAI's Chat Completions API. Authenticate with a client token: one you created under <a href="#clients">Clients</a>, or an entry of <span class="inline">CLIENT_TOKENS</span>, which <span class="inline">setup.sh</span> prints. The header is <span class="inline">Authorization: Bearer</span>; <span class="inline">x-api-key</span> works too.
       </p>
       <div class="code">
         <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
@@ -385,29 +398,38 @@ GROQ_API_KEY=gsk_... <span class="t-cmd">./setup.sh</span> --yes</code></pre>
   -H <span class="t-str">"Authorization: Bearer $CLIENT_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{
-    "model": "llama-3.1-8b-instant",
+    "model": "groq/llama-3.1-8b-instant",
     "messages": [
       {"role": "system", "content": "You are a helpful assistant."},
       {"role": "user", "content": "What is the capital of France?"}
-    ],
-    "temperature": 0.7,
-    "provider": "groq"
+    ]
   }'</span></code></pre>
       </div>
+
+      <h4>Which provider answers</h4>
+      <ol class="plain">
+        <li><span class="inline">provider</span> in the request body, if present. This field is SwitchBoard's own.</li>
+        <li>Otherwise <span class="inline">model</span> may be an <a href="#aliases">alias</a> that you defined.</li>
+        <li>Otherwise a provider's name in front of the model decides, as in <span class="inline">anthropic/claude-sonnet-5-6</span>.</li>
+        <li>Otherwise <span class="inline">SWITCHBOARD_PROVIDER</span> is used.</li>
+      </ol>
+      <p>
+        An unknown provider is answered with 400. A provider without a usable key is answered with 503.
+      </p>
 
       <h4>Request fields</h4>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Field</th><th scope="col">Type</th><th scope="col">Default</th><th scope="col">Notes</th></tr></thead>
           <tbody>
-            <tr><td><code>model</code></td><td>string</td><td>none</td><td>Required. Passed through to the provider verbatim.</td></tr>
+            <tr><td><code>model</code></td><td>string</td><td>none</td><td>Required. An alias, a model name, or <code>provider/model</code>.</td></tr>
             <tr><td><code>messages</code></td><td>array</td><td>none</td><td>Required. Text, content parts, <code>tool_calls</code> and <code>tool</code> results are all accepted.</td></tr>
-            <tr><td><code>temperature</code></td><td>float</td><td>provider's own</td><td>Current Claude models reject values below 1.</td></tr>
-            <tr><td><code>tools</code>, <code>tool_choice</code></td><td>array, string or object</td><td>none</td><td>Tool calls come back in <code>message.tool_calls</code>. Requests that use tools bypass the cache.</td></tr>
-            <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value.</td></tr>
-            <tr><td><code>provider</code></td><td>string</td><td><code>SWITCHBOARD_PROVIDER</code></td><td><code>groq</code>, <code>google</code>, <code>anthropic</code>, or a provider you added.</td></tr>
-            <tr><td>anything else</td><td></td><td></td><td>Forwarded as is. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
             <tr><td><code>stream</code></td><td>bool</td><td><code>false</code></td><td><code>true</code> returns server-sent events. See <a href="#limits">Limitations</a> for what happens when a stream breaks.</td></tr>
+            <tr><td><code>tools</code>, <code>tool_choice</code></td><td>array, string or object</td><td>none</td><td>Tool calls come back in <code>message.tool_calls</code>. Requests that use tools bypass the cache.</td></tr>
+            <tr><td><code>temperature</code></td><td>float</td><td>provider's own</td><td>Current Claude models reject values below 1.</td></tr>
+            <tr><td><code>max_tokens</code></td><td>int</td><td>provider's own</td><td>Defaults to 8192 for Anthropic, which requires a value. Sent to <code>api.openai.com</code> as <code>max_completion_tokens</code>, the only name OpenAI's reasoning models accept.</td></tr>
+            <tr><td><code>provider</code></td><td>string</td><td>none</td><td><code>groq</code>, <code>google</code>, <code>anthropic</code>, or a provider you added.</td></tr>
+            <tr><td>anything else</td><td></td><td></td><td>Forwarded as is. For Anthropic it is translated, or rejected with HTTP 400 if there is no equivalent.</td></tr>
           </tbody>
         </table>
       </div>
@@ -429,45 +451,351 @@ response = client.chat.completions.<span class="t-fn">create</span>(
 <span class="t-fn">print</span>(response.choices[<span class="t-num">0</span>].message.content)</code></pre>
       </div>
       <p>
-        The client sends <span class="inline">api_key</span> as the bearer token, so it must be one of
-        your client tokens. Anything else gets a <span class="inline">403</span>. See
-        <a href="#security">Auth &amp; exposure</a>.
+        The client sends <span class="inline">api_key</span> as the bearer token. A missing token gets 401 and a wrong one 403. See <a href="#security">Auth &amp; exposure</a>.
       </p>
 
       <h3 id="usage-headers">Response headers</h3>
-      <p>Every response carries routing and cache metadata.</p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Header</th><th scope="col">Description</th></tr></thead>
           <tbody>
-            <tr><td><code>X-Cache</code></td><td><code>HIT</code> if served from the semantic cache, <code>MISS</code> otherwise.</td></tr>
-            <tr><td><code>X-Semantic-Similarity</code></td><td>Cosine similarity of the closest cached prompt for the same model, provider and parameters. Absent if nothing was compared.</td></tr>
-            <tr><td><code>X-Provider</code></td><td>The provider that served the request. Present on misses.</td></tr>
-            <tr><td><code>X-Latency-Ms</code></td><td>Provider response time in milliseconds. Present on misses, except streams.</td></tr>
+            <tr><td><code>X-Request-ID</code></td><td>The id under which the request is logged. Send your own in the same header, up to 64 letters, digits, <code>.</code>, <code>_</code> or <code>-</code>.</td></tr>
+            <tr><td><code>X-Cache</code></td><td><code>HIT</code>, <code>MISS</code>, or <code>BYPASS</code> if the cache was not asked.</td></tr>
+            <tr><td><code>X-Cache-Type</code></td><td>On a hit: <code>exact</code> or <code>semantic</code>.</td></tr>
+            <tr><td><code>X-Semantic-Similarity</code></td><td>Similarity of the closest cached question, from 0 to 1. Absent if nothing was compared.</td></tr>
+            <tr><td><code>X-Provider</code></td><td>The provider that answered. Absent on hits.</td></tr>
+            <tr><td><code>X-Latency-Ms</code></td><td>The provider's response time. Absent on hits and streams.</td></tr>
+            <tr><td><code>Retry-After</code></td><td>On some 429 answers: how many seconds to wait.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>CORS note:</b> the gateway sends no CORS headers, so browser JavaScript on another origin
-        cannot read its responses. The bundled control panel is not affected, because nginx serves it
-        and the API from the same origin.
+        <b>CORS note:</b> the gateway sends no CORS headers, so browser JavaScript on another origin cannot read its responses. The dashboard is not affected, because nginx serves it and the API from the same origin.
       </div>
 
-      <h3 id="usage-cache">Cache behaviour in practice</h3>
+      <h3 id="usage-errors">Errors</h3>
       <p>
-        The cache matches on meaning, not on exact text. Asking the same thing a different way
-        still hits:
+        Errors have the shape of the API you called: OpenAI's, or Anthropic's on <span class="inline">/v1/messages</span>. They never contain a provider key or a provider's address.
+      </p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Status</th><th scope="col">Code or cause</th></tr></thead>
+          <tbody>
+            <tr><td><code>400</code></td><td>The request is invalid, names an unknown provider, or uses a parameter the provider has no equivalent for.</td></tr>
+            <tr><td><code>401</code>, <code>403</code></td><td>No token, or a wrong, disabled or expired one.</td></tr>
+            <tr><td><code>403</code></td><td><code>model_not_allowed</code> or <code>model_not_priced</code>. See <a href="#clients">Clients &amp; budgets</a>.</td></tr>
+            <tr><td><code>413</code></td><td>The body is larger than 32 MB.</td></tr>
+            <tr><td><code>429</code></td><td><code>rate_limit_exceeded</code> or <code>insufficient_quota</code> for the client token, or every key of the provider is rate limited.</td></tr>
+            <tr><td><code>502</code></td><td>Every key and target failed.</td></tr>
+            <tr><td><code>503</code></td><td>No usable key for the provider, or client tokens cannot be looked up because the database does not answer.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <hr>
+
+    <!-- OTHER APIS -->
+    <section id="apis">
+      <h2>Other APIs</h2>
+      <p>
+        All of these use the same tokens, limits, routing and request log as chat completions.
+      </p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Method</th><th scope="col">Endpoint</th><th scope="col">API</th></tr></thead>
+          <tbody>
+            <tr><td><code>POST</code></td><td><code>/v1/chat/completions</code></td><td>OpenAI Chat Completions</td></tr>
+            <tr><td><code>POST</code></td><td><code>/v1/responses</code></td><td>OpenAI Responses, without stored state</td></tr>
+            <tr><td><code>POST</code></td><td><code>/v1/messages</code></td><td>Anthropic Messages</td></tr>
+            <tr><td><code>POST</code></td><td><code>/v1/messages/count_tokens</code></td><td>Anthropic token counting</td></tr>
+            <tr><td><code>POST</code></td><td><code>/v1/embeddings</code></td><td>OpenAI Embeddings</td></tr>
+            <tr><td><code>GET</code></td><td><code>/v1/models</code></td><td>OpenAI model list</td></tr>
+            <tr><td><code>GET</code></td><td><code>/v1/models/{model_id}</code></td><td>One entry of that list</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="messages">Messages API</h3>
+      <p>
+        <span class="inline">POST /v1/messages</span> accepts what Anthropic's SDKs send, with the token in <span class="inline">x-api-key</span> or <span class="inline">Authorization</span>. Who answers decides what happens:
+      </p>
+      <ul>
+        <li><b>Anthropic</b> gets your request body as you wrote it, except for the model name, and its answer comes back unchanged. Thinking blocks, <span class="inline">cache_control</span>, server tools and beta headers work. These answers are never put in SwitchBoard's own cache.</li>
+        <li><b>Any other provider</b> gets a translated request, and its answer is translated back. Text, images, tools and JSON schemas are translated. Fields that only tune the answer, such as <span class="inline">thinking</span> and <span class="inline">top_k</span>, are ignored. Anything that would change what is being asked for is refused with 400.</li>
+      </ul>
+      <p>
+        <span class="inline">count_tokens</span> returns Anthropic's own count for its models. For other providers it is an estimate of about 4 characters per token.
+      </p>
+
+      <h3 id="claude-code">Claude Code</h3>
+      <p>
+        Set three environment variables. A model name without a provider goes to <span class="inline">SWITCHBOARD_PROVIDER</span>, so use <span class="inline">provider/model</span> or an alias.
       </p>
       <div class="code">
-        <div class="code__bar"><span class="code__lang">output</span><button class="code__copy" type="button">Copy</button></div>
-<pre><code>"Say hi in five words."      → X-Cache: MISS   X-Provider: groq   X-Latency-Ms: 424.0
-"Say hi in five words."      → X-Cache: HIT    X-Semantic-Similarity: 1.0000
-"Greet me using five words." → X-Cache: HIT    X-Semantic-Similarity: 0.9144</code></pre>
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-cmd">export</span> ANTHROPIC_BASE_URL=<span class="t-str">"http://localhost:8000"</span>
+<span class="t-cmd">export</span> ANTHROPIC_AUTH_TOKEN=<span class="t-str">"your-client-token"</span>
+<span class="t-cmd">export</span> ANTHROPIC_MODEL=<span class="t-str">"anthropic/claude-sonnet-5-6"</span>
+<span class="t-cmd">claude</span></code></pre>
       </div>
       <p>
-        A hit costs one embedding call and no completion tokens. Entries expire one hour after
-        they are written.
+        Claude Code also calls other models by their plain names, for example for small background tasks. Define an <a href="#aliases">alias</a> for each name you see fail under Requests in the dashboard, or set <span class="inline">SWITCHBOARD_PROVIDER=anthropic</span>.
       </p>
+      <div class="note">
+        <b>How far this was tested:</b> Claude Code completed a tool-using task through the gateway against a mock provider. It was not tried against a live one.
+      </div>
+
+      <h3 id="responses">Responses API</h3>
+      <p>
+        <span class="inline">POST /v1/responses</span> works with every provider by translation, streaming included. It is stateless: nothing is stored, so each request must carry the whole conversation in <span class="inline">input</span>. <span class="inline">previous_response_id</span>, <span class="inline">conversation</span>, <span class="inline">background</span> and stored prompts are refused with 400. So are tools that OpenAI hosts, such as web search. Only <span class="inline">function</span> tools, which you run yourself, are supported.
+      </p>
+
+      <h3 id="embeddings">Embeddings</h3>
+      <p>
+        <span class="inline">POST /v1/embeddings</span> is passed to the provider that <span class="inline">provider</span>, a <span class="inline">provider/model</span> name or <span class="inline">SWITCHBOARD_PROVIDER</span> selects. Aliases are refused, because vectors of different models cannot be compared. Anthropic has no embeddings API, so it is refused too. Whether another provider has one is up to that provider.
+      </p>
+
+      <h3 id="models">Models</h3>
+      <p>
+        <span class="inline">GET /v1/models</span> lists your aliases, then the models of every provider with an enabled key, as <span class="inline">provider/model</span>. A client token sees only the models it may use. Provider lists are kept for 10 minutes. If a provider does not answer, its last known list is used.
+      </p>
+    </section>
+
+    <hr>
+
+    <!-- CLIENTS -->
+    <section id="clients">
+      <h2>Clients &amp; budgets</h2>
+      <p>
+        A client token identifies one application or person. Create it in the dashboard under Clients, or through the admin API. The token starts with <span class="inline">sb-</span> and is shown once: only a hash is stored.
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/clients \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="t-str">"Content-Type: application/json"</span> \
+  -d <span class="t-str">'{
+    "name": "support-bot",
+    "rpm_limit": 60,
+    "budget_usd": 25,
+    "budget_period": "month",
+    "allowed_models": ["fast", "groq/*"]
+  }'</span></code></pre>
+      </div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>name</code></td><td>Required. Shown in the request log and analytics.</td></tr>
+            <tr><td><code>rpm_limit</code></td><td>Requests per minute.</td></tr>
+            <tr><td><code>tpm_limit</code></td><td>Tokens per minute, prompt and reply together.</td></tr>
+            <tr><td><code>budget_usd</code></td><td>Spending limit per <code>budget_period</code>.</td></tr>
+            <tr><td><code>budget_period</code></td><td><code>day</code> or <code>month</code> (the default). Restarts at midnight UTC, or on the first of the month in UTC.</td></tr>
+            <tr><td><code>allowed_models</code></td><td>Aliases, model names or <code>provider/model</code>, with <code>*</code>, <code>?</code> and <code>[]</code> as wildcards. An entry with a slash always starts with the provider. Empty means all.</td></tr>
+            <tr><td><code>expires_at</code></td><td>A date and time with its UTC offset.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Every limit is optional. Changes, disabling and deleting apply from the token's next request, without a restart. Tokens from <span class="inline">CLIENT_TOKENS</span> in the environment also work, and have no limits.
+      </p>
+
+      <h3 id="limit-answers">What a refused caller sees</h3>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Status and code</th><th scope="col">Reason</th></tr></thead>
+          <tbody>
+            <tr><td><code>429</code> <code>rate_limit_exceeded</code></td><td>A per-minute limit is reached, or running requests may use up the rest of the budget. <code>Retry-After</code> says how long to wait.</td></tr>
+            <tr><td><code>429</code> <code>insufficient_quota</code></td><td>The budget for this day or month is used up.</td></tr>
+            <tr><td><code>403</code> <code>model_not_allowed</code></td><td>The model is not in <code>allowed_models</code>.</td></tr>
+            <tr><td><code>403</code> <code>model_not_priced</code></td><td>The token has a budget and the model has no known price. For an alias, every target needs one.</td></tr>
+            <tr><td><code>400</code></td><td>A token with a budget or model list sent <code>models</code>, <code>route</code>, <code>speed</code>, or a <code>service_tier</code> other than <code>auto</code>, <code>default</code>, <code>flex</code> or <code>standard_only</code>. These could switch to another model or a dearer tier.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="budget-accuracy">How exact the limits are</h3>
+      <ul>
+        <li>While a request runs, the gateway holds back an estimate: the prompt plus at most 1,000 reply tokens. A burst of requests can therefore overshoot only a little, but a single long reply can still pass the limit.</li>
+        <li>If a stream is cut off before the provider reports its usage, the usage is estimated at 4 bytes per token, and the log marks it as estimated.</li>
+        <li>Per-minute limits are kept in memory. They restart with the gateway and hold for one gateway process. Budgets are summed from the request log, so they survive a restart.</li>
+        <li>Costs are estimates based on the <a href="#prices">price list</a>. Your provider's bill is what counts.</li>
+      </ul>
+    </section>
+
+    <hr>
+
+    <!-- ROUTING -->
+    <section id="routing">
+      <h2>Routing &amp; fallback</h2>
+      <h3 id="aliases">Aliases</h3>
+      <p>
+        An alias is a model name that you define. It has 1 to 10 targets, each a provider and a model. Applications send the alias as <span class="inline">model</span>, and you can change what is behind it without touching them.
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-cmd">curl</span> -X PUT http://localhost:8000/admin/routes/fast \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="t-str">"Content-Type: application/json"</span> \
+  -d <span class="t-str">'{
+    "strategy": "priority",
+    "targets": [
+      {"provider": "groq", "model": "openai/gpt-oss-20b"},
+      {"provider": "google", "model": "gemini-3.1-flash-lite"}
+    ]
+  }'</span></code></pre>
+      </div>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Strategy</th><th scope="col">Order of the targets</th></tr></thead>
+          <tbody>
+            <tr><td><code>priority</code></td><td>As listed. The second is used only if the first fails.</td></tr>
+            <tr><td><code>weighted</code></td><td>The first is drawn at random by each target's <code>weight</code> (1 to 1000, default 1). The rest follow as listed.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="key-order">Which key is used</h3>
+      <p>
+        Within a provider, enabled keys are tried in this order:
+      </p>
+      <ol class="plain">
+        <li>Keys whose remaining quota is unknown, because they are new or their limit has been reset.</li>
+        <li>Keys with quota left, most remaining tokens first.</li>
+        <li>Keys that are used up, meaning at most 100 tokens or no requests left, soonest reset first.</li>
+      </ol>
+
+      <h3 id="failover">What each failure does</h3>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Provider's answer</th><th scope="col">What the gateway does</th></tr></thead>
+          <tbody>
+            <tr><td><code>429</code></td><td>Marks the key as used up until its reset (60 seconds ahead if none is known) and tries the next key.</td></tr>
+            <tr><td><code>401</code></td><td><b>Disables the key</b> until you enable it again, and tries the next one. For embeddings the key stays enabled.</td></tr>
+            <tr><td><code>5xx</code>, no connection, timeout</td><td>Tries the next key. A connection lost before the answer started is first retried once with the same key.</td></tr>
+            <tr><td><code>400</code>, <code>422</code></td><td>Returned to the caller at once. The request would fail anywhere.</td></tr>
+            <tr><td><code>402</code>, <code>403</code>, <code>404</code>, <code>413</code> and other <code>4xx</code></td><td>Skips the provider's other keys and tries the next target.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        If nothing answers, the caller gets the most useful error: 429 if a key was rate limited (with the provider's <span class="inline">Retry-After</span>, the shortest if there are several), then a provider's 4xx, then 502. Failover stops once the first part of a stream has been sent.
+      </p>
+
+      <h3 id="breakers">Circuit breakers</h3>
+      <p>
+        After <span class="inline">BREAKER_FAILURES</span> failures in a row (5xx or no connection), a provider's breaker opens for <span class="inline">BREAKER_COOLDOWN_SECONDS</span>. Aliases then use their other targets first. After the cooldown, one request is let through to test the provider, and a success closes the breaker.
+      </p>
+      <p>
+        A provider with an open breaker is put off, not dropped: if no other target answers, it is tried after all. A target whose keys are all used up is treated the same way. Breaker state is kept in memory. <span class="inline">GET /admin/health</span> and the dashboard show it.
+      </p>
+
+      <h3 id="maintenance">Background tasks</h3>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Task</th><th scope="col">Interval</th><th scope="col">Effect</th></tr></thead>
+          <tbody>
+            <tr><td>Rate-limit sweeper</td><td>5 s</td><td>Clears the quota of keys whose reset time has passed.</td></tr>
+            <tr><td>Cleanup</td><td>600 s</td><td>Deletes per-minute key usage older than 25 hours, and request log rows older than <code>REQUEST_LOG_RETENTION_DAYS</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <hr>
+
+    <!-- CACHE -->
+    <section id="cache">
+      <h2>Response cache</h2>
+      <p>
+        The gateway keeps answers in Redis for <span class="inline">CACHE_TTL_SECONDS</span>. A hit makes no completion call to the provider and costs nothing in the analytics. Entries are separate per client token, so no caller is answered from another's requests.
+      </p>
+      <ul>
+        <li><b>Exact match.</b> The same caller sends the same messages, model and parameters again. This needs no embedding and no Google key.</li>
+        <li><b>Semantic match.</b> Only the last user message differs, and its meaning is close enough: a cosine similarity of at least <span class="inline">CACHE_SIMILARITY_THRESHOLD</span>. Any numbers in it must be the same. This needs <span class="inline">GOOGLE_API_KEY</span>, and sends that message to Google for an embedding.</li>
+      </ul>
+      <div class="note note--warn">
+        <b>Check the threshold on your own traffic.</b> The default of 0.9 has not been measured against live embeddings since the cache was rewritten. Compare the <span class="inline">X-Semantic-Similarity</span> headers with the answers, and raise the setting if different questions share one. Setting it to 1 leaves practically only exact matches.
+      </div>
+
+      <h3 id="cache-bypass">What is not cached</h3>
+      <ul>
+        <li>Requests with tools, tool results, or content parts such as images.</li>
+        <li><span class="inline">/v1/messages</span> when Anthropic is the target, or one of an alias's targets. Embeddings are not cached either.</li>
+        <li>Answers that did not end with <span class="inline">finish_reason: stop</span>, and streams that broke off. Complete streams of plain text are stored, and a hit can be replayed as a stream.</li>
+      </ul>
+
+      <h3 id="cache-control">Control per request</h3>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Request header</th><th scope="col">Effect</th></tr></thead>
+          <tbody>
+            <tr><td><code>Cache-Control: no-cache</code></td><td>Does not look in the cache, but stores the new answer.</td></tr>
+            <tr><td><code>Cache-Control: no-store</code></td><td>Neither looks nor stores.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="cache-config">Status, clearing and switching off</h3>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-com"># entries, lifetime, and whether semantic matching is on</span>
+<span class="t-cmd">curl</span> http://localhost:8000/admin/cache -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span>
+
+<span class="t-com"># delete every entry</span>
+<span class="t-cmd">curl</span> -X DELETE http://localhost:8000/admin/cache -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
+      </div>
+      <p>
+        Clearing answers 503 if Redis is down. Set <span class="inline">CACHE_TTL_SECONDS=0</span> to turn the cache off. If Redis stops working, requests go on without it and report <span class="inline">X-Cache: BYPASS</span>. Under Compose, Redis is limited to 512 MB and drops the least recently used entries first.
+      </p>
+    </section>
+
+    <hr>
+
+    <!-- ANALYTICS -->
+    <section id="analytics">
+      <h2>Analytics &amp; prices</h2>
+      <p>
+        Every well-formed request to <span class="inline">/v1</span> with a valid token gets one row in the request log: who called, the model, the provider that answered, tokens, cost, latency, attempts and outcome. <b>Prompts and replies are never stored there</b>, and error texts are redacted. Rows are deleted after <span class="inline">REQUEST_LOG_RETENTION_DAYS</span>.
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-com"># totals, a time series, and the top models, providers and clients</span>
+<span class="t-cmd">curl</span> <span class="t-str">"http://localhost:8000/admin/analytics?hours=24"</span> -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span>
+
+<span class="t-com"># single requests, newest first</span>
+<span class="t-cmd">curl</span> <span class="t-str">"http://localhost:8000/admin/requests?status=error&amp;limit=20"</span> -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
+      </div>
+      <p>
+        <span class="inline">/admin/requests</span> filters by <span class="inline">status</span> (<span class="inline">success</span>, <span class="inline">error</span>, <span class="inline">rejected</span> or <span class="inline">cancelled</span>), <span class="inline">provider</span>, <span class="inline">model</span> and <span class="inline">client</span>. For the next page, pass <span class="inline">next_before_id</span> as <span class="inline">before_id</span>.
+      </p>
+
+      <h3 id="prices">Prices</h3>
+      <p>
+        Costs come from a table of prices in US dollars per million tokens. The gateway starts with list prices for a number of models. They are only a starting point: check them against your provider's price page, and change them under Prices in the dashboard.
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-cmd">curl</span> -X PUT http://localhost:8000/admin/prices \
+  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
+  -H <span class="t-str">"Content-Type: application/json"</span> \
+  -d <span class="t-str">'{
+    "provider": "groq",
+    "model": "llama-3.1-8b-instant",
+    "input_per_mtok": 0.10,
+    "output_per_mtok": 0.20
+  }'</span></code></pre>
+      </div>
+      <p>
+        The figures above only show the format; they are not real prices.
+      </p>
+      <ul>
+        <li><span class="inline">cached_input_per_mtok</span> and <span class="inline">cache_write_per_mtok</span> are optional prices for the provider's own prompt cache. Without them, those tokens cost the same as other input. <span class="inline">PUT</span> replaces the whole price, so a field you leave out is cleared.</li>
+        <li>A model without a price has an unknown cost, not a cost of zero. Groq publishes no price for its Llama models, so they have none until you add one.</li>
+        <li>A new price applies to new requests. Logged costs do not change.</li>
+        <li>Cache hits cost 0, and the log records what they saved.</li>
+      </ul>
     </section>
 
     <hr>
@@ -475,37 +803,39 @@ response = client.chat.completions.<span class="t-fn">create</span>(
     <!-- CONFIGURATION -->
     <section id="configuration">
       <h2>Configuration</h2>
-
       <h3 id="env">Environment variables</h3>
       <p>
-        Read by <span class="inline">core/config.py</span> from the environment or a
-        <span class="inline">.env</span> file. Unknown keys are permitted, so extra entries in
-        <span class="inline">.env</span> won't break startup.
+        <span class="inline">core/config.py</span> reads these from the environment or from a <span class="inline">.env</span> file. Changes apply after a restart. A value that is out of range stops the gateway from starting. A name in <span class="inline">.env</span> that nothing reads is reported as a warning in the log.
       </p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Variable</th><th scope="col">Required</th><th scope="col">Default</th><th scope="col">Description</th></tr></thead>
           <tbody>
             <tr><td><code>ENCRYPTION_KEY</code></td><td>Yes</td><td>none</td><td>Fernet key used to encrypt provider keys at rest.</td></tr>
-            <tr><td><code>ADMIN_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Guards <code>/admin/*</code>, <code>/metrics</code> and <code>/openapi.json</code>; also valid on <code>/v1/*</code>.</td></tr>
-            <tr><td><code>CLIENT_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Guards <code>/v1/*</code> only.</td></tr>
+            <tr><td><code>ADMIN_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Open every route, including <code>/admin/*</code>, <code>/metrics</code> and <code>/openapi.json</code>.</td></tr>
+            <tr><td><code>CLIENT_TOKENS</code></td><td>Yes</td><td>none</td><td>Comma-separated. Open <code>/v1/*</code> only, without limits.</td></tr>
             <tr><td><code>REDIS_PASSWORD</code></td><td>Compose only</td><td>none</td><td>Password of the bundled Redis.</td></tr>
             <tr><td><code>GRAFANA_ADMIN_PASSWORD</code></td><td>Compose only</td><td>none</td><td>Password of the Grafana <code>admin</code> user.</td></tr>
-            <tr><td><code>GROQ_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Seeded into the database on first start if no Groq key exists yet.</td></tr>
-            <tr><td><code>GOOGLE_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Used for the semantic cache's embeddings only. Absent ⇒ cache disabled.</td></tr>
-            <tr><td><code>ANTHROPIC_API_KEY</code></td><td>No</td><td><code>""</code></td><td>Has no effect on requests. Add the key through the admin API.</td></tr>
-            <tr><td><code>SWITCHBOARD_PROVIDER</code></td><td>No</td><td><code>groq</code></td><td>Provider used when a request omits <code>provider</code>.</td></tr>
-            <tr><td><code>REDIS_URL</code></td><td>No</td><td><code>redis://localhost:6379/0</code></td><td>Compose overrides this to <code>redis://:$REDIS_PASSWORD@redis:6379/0</code>.</td></tr>
-            <tr><td><code>SQLITE_DB_PATH</code></td><td>No</td><td><code>data/switchboard.db</code></td><td>Compose overrides this to <code>/app/data/switchboard.db</code>.</td></tr>
+            <tr><td><code>GROQ_API_KEY</code></td><td>No</td><td>empty</td><td>Copied into the database at startup if it holds no Groq key.</td></tr>
+            <tr><td><code>GOOGLE_API_KEY</code></td><td>No</td><td>empty</td><td>Used only for the embeddings of the semantic cache. Empty: only identical requests hit the cache.</td></tr>
+            <tr><td><code>ANTHROPIC_API_KEY</code></td><td>No</td><td>empty</td><td>Has no effect on requests. Add the key in the dashboard.</td></tr>
+            <tr><td><code>SWITCHBOARD_PROVIDER</code></td><td>No</td><td><code>groq</code></td><td>Provider for a request that names none.</td></tr>
+            <tr><td><code>REDIS_URL</code></td><td>No</td><td><code>redis://localhost:6379/0</code></td><td>Compose sets this to <code>redis://:$REDIS_PASSWORD@redis:6379/0</code>.</td></tr>
+            <tr><td><code>SQLITE_DB_PATH</code></td><td>No</td><td><code>data/switchboard.db</code></td><td>Compose sets this to <code>/app/data/switchboard.db</code>.</td></tr>
+            <tr><td><code>CACHE_TTL_SECONDS</code></td><td>No</td><td><code>3600</code></td><td>How long an answer stays in the cache. 0 turns the cache off.</td></tr>
+            <tr><td><code>CACHE_SIMILARITY_THRESHOLD</code></td><td>No</td><td><code>0.9</code></td><td>How alike two questions must be to share an answer, from 0 to 1.</td></tr>
+            <tr><td><code>BREAKER_FAILURES</code></td><td>No</td><td><code>5</code></td><td>Failures in a row that open a provider's circuit breaker.</td></tr>
+            <tr><td><code>BREAKER_COOLDOWN_SECONDS</code></td><td>No</td><td><code>30</code></td><td>How long it stays open.</td></tr>
+            <tr><td><code>REQUEST_LOG_RETENTION_DAYS</code></td><td>No</td><td><code>90</code></td><td>Days to keep the request log. At least 31, because monthly budgets are summed from it.</td></tr>
+            <tr><td><code>LOG_FORMAT</code></td><td>No</td><td><code>text</code></td><td><code>json</code> writes one JSON object per line.</td></tr>
+            <tr><td><code>ALERT_WEBHOOK_URL</code></td><td>No</td><td>empty</td><td>Where <a href="#alerts">alerts</a> are sent. Empty: no alerts. Treat it as a secret.</td></tr>
             <tr><td><code>PORT</code></td><td>No</td><td><code>8000</code></td><td>Only for <code>python -m gateway.main</code>. Docker and the <code>uvicorn</code> command set the port themselves.</td></tr>
             <tr><td><code>HOST</code></td><td>No</td><td><code>0.0.0.0</code></td><td>Same.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>Seeding is one-shot.</b> <span class="inline">GROQ_API_KEY</span> is inserted into the
-        database only when no Groq key is present. Once a key exists, changing the variable has no
-        effect. Manage keys through the <a href="#admin">admin API</a> from then on.
+        <b>Provider keys live in the database.</b> Once a Groq key is stored there, changing <span class="inline">GROQ_API_KEY</span> has no effect. Manage keys in the dashboard or through the <a href="#admin">admin API</a>.
       </div>
 
       <h3 id="hostports">Host port mappings</h3>
@@ -519,128 +849,31 @@ response = client.chat.completions.<span class="t-fn">create</span>(
           <thead><tr><th scope="col">Variable</th><th scope="col">Default</th><th scope="col">Service</th></tr></thead>
           <tbody>
             <tr><td><code>GATEWAY_PORT</code></td><td><code>8000</code></td><td>Gateway</td></tr>
-            <tr><td><code>ADMIN_UI_PORT</code></td><td><code>3000</code></td><td>Control panel</td></tr>
+            <tr><td><code>ADMIN_UI_PORT</code></td><td><code>3000</code></td><td>Dashboard</td></tr>
             <tr><td><code>PROMETHEUS_PORT</code></td><td><code>9090</code></td><td>Prometheus</td></tr>
             <tr><td><code>GRAFANA_PORT</code></td><td><code>3001</code></td><td>Grafana</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h3 id="cache-config">Semantic cache</h3>
-      <p>
-        Cache behaviour is currently defined in code, in
-        <span class="inline">cache/redis_client.py</span>, not through environment variables. To
-        change any of it, edit the constructor:
-      </p>
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th scope="col">Setting</th><th scope="col">Value</th><th scope="col">Meaning</th></tr></thead>
-          <tbody>
-            <tr><td><code>self.ttl</code></td><td><code>3600</code></td><td>Entry lifetime in seconds, applied with <code>SETEX</code>.</td></tr>
-            <tr><td><code>self.similarity_threshold</code></td><td><code>0.9</code></td><td>Minimum cosine similarity for a hit. Raised from a lower value to stop distinct prompts matching.</td></tr>
-            <tr><td><code>self.embedding_model</code></td><td><code>gemini-embedding-001</code></td><td>Model used to embed the joined message text.</td></tr>
-            <tr><td>Key prefix</td><td><code>nexus:cache:*</code></td><td>Redis namespace. This is a legacy prefix; it is not <code>switchboard:</code>.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p>
-        A hit requires the same model, the same provider and the same request parameters; only the
-        prompt may differ. Retrieval scans <em>all</em> keys under the prefix, skips entries that
-        do not qualify, and compares the remaining embeddings in Python. See
-        <a href="#limits">Limitations</a> before pointing production traffic at it.
-      </p>
-      <h4>Turning the cache off</h4>
-      <p>
-        Leave <span class="inline">GOOGLE_API_KEY</span> unset. The embedding client is never
-        constructed, <span class="inline">_get_embedding</span> returns
-        <span class="inline">None</span>, and both the read and write paths skip the cache while the
-        gateway keeps serving normally.
-      </p>
-      <h4>Clearing the cache</h4>
-      <div class="code">
-        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
-<pre><code><span class="t-com"># Redis holds nothing but the cache</span>
-<span class="t-cmd">docker</span> compose exec -e REDISCLI_AUTH=<span class="t-str">"$(sed -n 's/^REDIS_PASSWORD=//p' .env)"</span> redis redis-cli FLUSHDB</code></pre>
-      </div>
-
-      <h3 id="routing">Routing &amp; key rotation</h3>
-      <p>Provider selection resolves in this order:</p>
-      <ol class="plain">
-        <li><span class="inline">provider</span> in the request body, if present.</li>
-        <li><span class="inline">SWITCHBOARD_PROVIDER</span> from the environment.</li>
-        <li><span class="inline">groq</span> as the final fallback.</li>
-      </ol>
-      <p>An unrecognised name returns <span class="inline">502</span> rather than silently falling back.</p>
-
-      <h4>Key selection</h4>
-      <p>
-        <span class="inline">KeyManager.get_available_key</span> orders enabled keys for the
-        provider like this:
-      </p>
-      <ol class="plain">
-        <li>Keys never used before, where <span class="inline">rate_limit_remaining_tokens IS NULL</span>, are treated as unlimited and preferred. Anthropic keys stay in this state, because their quota is not tracked.</li>
-        <li>Then keys with remaining tokens above <span class="inline">MIN_TOKENS_THRESHOLD</span> (<b>100</b>), highest remaining first.</li>
-        <li>If every key is below the threshold, the one with the soonest reset is used anyway, with a warning logged.</li>
-      </ol>
-
-      <h4>Failover</h4>
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th scope="col">Provider response</th><th scope="col">Action</th></tr></thead>
-          <tbody>
-            <tr><td><code>429</code></td><td>Key marked exhausted (reset defaults to 60s ahead), <code>switchboard_key_switches_total</code> increments, next key tried.</td></tr>
-            <tr><td><code>401</code></td><td>Key <b>disabled permanently</b> in the database, next key tried.</td></tr>
-            <tr><td><code>5xx</code></td><td>Next key tried; the key is left enabled.</td></tr>
-            <tr><td>Other <code>4xx</code></td><td>Not retried. The provider's status and message are passed to the caller.</td></tr>
-            <tr><td>All keys tried</td><td>The gateway returns <code>502 Bad Gateway</code> with the last error attached.</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h4>Background maintenance</h4>
-      <div class="tablewrap">
-        <table>
-          <thead><tr><th scope="col">Task</th><th scope="col">Interval</th><th scope="col">Effect</th></tr></thead>
-          <tbody>
-            <tr><td>Rate-limit sweeper</td><td>5s</td><td>Clears quota fields on keys whose reset time has passed, making them selectable again.</td></tr>
-            <tr><td>Usage bucket cleanup</td><td>600s</td><td>Deletes per-minute usage buckets older than 25 hours.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p>
-        Both are asyncio tasks started in the FastAPI lifespan and cancelled on shutdown. The
-        intervals live in <span class="inline">gateway/main.py</span>.
-      </p>
-
       <h3 id="security">Auth &amp; exposure</h3>
       <p>
-        Every route except <span class="inline">/health</span> and the empty
-        <span class="inline">/docs</span> page needs an
-        <span class="inline">Authorization: Bearer</span> token. A missing token gets
-        <span class="inline">401</span>, a wrong one <span class="inline">403</span>.
+        Every route needs a token except <span class="inline">/health</span>, <span class="inline">/ready</span> and the empty <span class="inline">/docs</span> page. A missing token gets 401, a wrong one 403.
       </p>
       <ul>
-        <li><b><code>CLIENT_TOKENS</code></b> open <span class="inline">/v1/*</span> only. Give these to applications.</li>
-        <li><b><code>ADMIN_TOKENS</code></b> open everything, including <span class="inline">/admin/*</span> and <span class="inline">/metrics</span>. The control panel needs one.</li>
+        <li><b>Client tokens</b> open <span class="inline">/v1/*</span> only. Give these to applications, preferably one <a href="#clients">per application</a>.</li>
+        <li><b><span class="inline">ADMIN_TOKENS</span></b> open everything. The dashboard needs one.</li>
       </ul>
       <p>
-        Both are comma-separated lists, so you can rotate without downtime: add the new token, move
-        callers over, then remove the old one. The gateway refuses to start if either is empty.
+        Both settings are comma-separated lists, so you can change tokens without downtime: add the new one and restart, move the callers over, then remove the old one. The gateway refuses to start if either is empty.
       </p>
       <div class="note note--warn">
-        <b>Add TLS before exposing it.</b> The gateway speaks plain HTTP, so tokens are readable in
-        transit. Put a reverse proxy that terminates TLS in front of it.
+        <b>Add TLS before exposing it.</b> The gateway speaks plain HTTP, so tokens are readable in transit. Put a reverse proxy that terminates TLS in front of it.
       </div>
-      <p>It also protects:</p>
       <ul>
-        <li><b>Keys at rest.</b> Provider credentials are Fernet-encrypted (AES-128-CBC with HMAC) before insertion into SQLite and decrypted only at the moment a request is sent.</li>
-        <li><b>Keys in responses.</b> <span class="inline">/admin/keys</span> and <span class="inline">/admin/stats</span> return masked values: first four and last four characters only.</li>
-        <li><b>Prompt residency.</b> Prompts and responses stay on your host except for the call to the provider you selected, plus the embedding call to Google when the semantic cache is enabled.</li>
-      </ul>
-      <p>Two further deployment notes from <span class="inline">docker-compose.yml</span>:</p>
-      <ul>
-        <li>The project directory is not mounted into the gateway container, because it holds <span class="inline">.env</span>. After changing code, rebuild with <span class="inline">docker compose up -d --build</span>.</li>
-        <li>Redis is password-protected and not published on the host.</li>
+        <li><b>Provider keys</b> are encrypted with Fernet (AES-128-CBC with HMAC) before they are written to SQLite, and decrypted only when they are used. The admin API returns them masked.</li>
+        <li><b>Prompts and replies</b> stay on your host except for the call to the provider, and the embedding call to Google if you set <span class="inline">GOOGLE_API_KEY</span>. Answers are kept in Redis while they are cached.</li>
+        <li><b>Containers.</b> The gateway runs as an unprivileged user (uid 10001). Redis has a password and is not published on the host. The project directory is not mounted, because it holds <span class="inline">.env</span>, so rebuild with <span class="inline">docker compose up -d --build</span> after changing code.</li>
       </ul>
     </section>
 
@@ -650,22 +883,37 @@ response = client.chat.completions.<span class="t-fn">create</span>(
     <section id="admin">
       <h2>Admin API</h2>
       <p>
-        Mounted under <span class="inline">/admin</span>. Every endpoint needs an admin token.
-        Interactive documentation is at <span class="inline">/docs</span>, which asks for the token.
+        Every endpoint needs an admin token. Interactive documentation is at <span class="inline">/docs</span>, which asks for the token.
       </p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Method</th><th scope="col">Endpoint</th><th scope="col">Description</th></tr></thead>
           <tbody>
-            <tr><td><code>POST</code></td><td><code>/admin/keys</code></td><td>Add a key for a provider. Body: <code>provider</code>, <code>api_key</code>, optional <code>label</code>.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/admin/keys</code></td><td>Add a provider key. Body: <code>provider</code>, <code>api_key</code>, optional <code>label</code>.</td></tr>
             <tr><td><code>GET</code></td><td><code>/admin/keys</code></td><td>List all keys, masked. Optional <code>?provider=</code> filter.</td></tr>
-            <tr><td><code>DELETE</code></td><td><code>/admin/keys/{key_id}</code></td><td>Delete a key. <code>404</code> if it doesn't exist.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/keys/{key_id}</code></td><td>Delete a key.</td></tr>
             <tr><td><code>PATCH</code></td><td><code>/admin/keys/{key_id}</code></td><td>Enable or disable a key. Body: <code>{"is_enabled": true}</code>.</td></tr>
-            <tr><td><code>GET</code></td><td><code>/admin/keys/usage</code></td><td>Per-key request and token counts for the last 24 hours and the last minute.</td></tr>
-            <tr><td><code>GET</code></td><td><code>/admin/providers</code></td><td>Providers with total keys, enabled keys and keys still holding quota.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/keys/usage</code></td><td>Requests and tokens per key, for the last 24 hours and the last minute.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/providers</code></td><td>Providers with their total, enabled and still usable keys.</td></tr>
             <tr><td><code>POST</code></td><td><code>/admin/providers</code></td><td>Add an OpenAI-compatible provider. Body: <code>name</code>, <code>base_url</code>.</td></tr>
             <tr><td><code>DELETE</code></td><td><code>/admin/providers/{name}</code></td><td>Delete an added provider and all of its keys.</td></tr>
-            <tr><td><code>GET</code></td><td><code>/admin/stats</code></td><td>Totals plus full rate-limit state for every key.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/stats</code></td><td>Key totals, and the rate-limit state of every key.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/admin/clients</code></td><td>Create a client token. The only answer that contains it. See <a href="#clients">Clients</a>.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/clients</code></td><td>List client tokens with their limits.</td></tr>
+            <tr><td><code>PATCH</code></td><td><code>/admin/clients/{client_id}</code></td><td>Change limits, or disable. Fields you leave out stay as they are; <code>null</code> clears a limit.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/clients/{client_id}</code></td><td>Revoke a token for good. Its logged requests stay.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/routes</code></td><td>List aliases and their targets.</td></tr>
+            <tr><td><code>PUT</code></td><td><code>/admin/routes/{alias}</code></td><td>Create or replace an <a href="#aliases">alias</a>.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/routes/{alias}</code></td><td>Delete an alias.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/health</code></td><td>The circuit breaker of every provider.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/cache</code></td><td>Cache status, number of entries and settings.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/cache</code></td><td>Delete every cached answer.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/analytics</code></td><td>Totals, a time series and the top models, providers and clients. <code>?hours=</code>, 1 to 2160.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/requests</code></td><td>The request log, newest first, with <a href="#analytics">filters</a>.</td></tr>
+            <tr><td><code>GET</code></td><td><code>/admin/prices</code></td><td>List prices.</td></tr>
+            <tr><td><code>PUT</code></td><td><code>/admin/prices</code></td><td>Add or replace a <a href="#prices">price</a>.</td></tr>
+            <tr><td><code>DELETE</code></td><td><code>/admin/prices</code></td><td>Delete a price. <code>?provider=</code> and <code>?model=</code>.</td></tr>
+            <tr><td><code>POST</code></td><td><code>/admin/alerts/test</code></td><td>Send a test message to <code>ALERT_WEBHOOK_URL</code>.</td></tr>
           </tbody>
         </table>
       </div>
@@ -688,34 +936,34 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
   -H <span class="t-str">"Content-Type: application/json"</span> \
   -d <span class="t-str">'{"name": "mistral", "base_url": "https://api.mistral.ai/v1"}'</span>
 
-<span class="t-com"># take a key out of rotation without deleting it</span>
+<span class="t-com"># take a key out of use without deleting it</span>
 <span class="t-cmd">curl</span> -X PATCH http://localhost:8000/admin/keys/3 \
   -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span> \
   -H <span class="t-str">"Content-Type: application/json"</span> \
-  -d <span class="t-str">'{"is_enabled": false}'</span>
-
-<span class="t-com"># who has quota left?</span>
-<span class="t-cmd">curl</span> http://localhost:8000/admin/providers \
-  -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
+  -d <span class="t-str">'{"is_enabled": false}'</span></code></pre>
       </div>
       <p>
-        <span class="inline">base_url</span> is the one you would give an OpenAI client, and it cannot
-        be edited later. A server that needs no key still needs a placeholder one, such as
-        <span class="inline">none</span>. In Docker, use
-        <span class="inline">host.docker.internal</span> instead of <span class="inline">localhost</span>
-        for a server on the same machine.
+        <span class="inline">base_url</span> is the one you would give an OpenAI client, and it cannot be edited later. A server that needs no key still needs a placeholder one, such as <span class="inline">none</span>. In Docker, use <span class="inline">host.docker.internal</span> instead of <span class="inline">localhost</span> for a server on the same machine.
       </p>
 
-      <h3 id="admin-ui">Control panel</h3>
+      <h3 id="admin-ui">Dashboard</h3>
       <p>
-        A static dashboard ships as the <span class="inline">admin-ui</span> service on port 3000,
-        a single <span class="inline">vis/index.html</span> served by nginx, which reverse-proxies
-        <span class="inline">/v1/</span>, <span class="inline">/admin/</span> and
-        <span class="inline">/health</span> to the gateway
-        over the Compose network. It asks for an admin token. Because everything is same-origin there, the panel can read the
-        <span class="inline">X-Cache</span> and <span class="inline">X-Provider</span> headers
-        directly.
+        The dashboard runs as the <span class="inline">admin-ui</span> service on port 3000 and asks for an admin token. It is plain HTML, CSS and JavaScript in <span class="inline">vis/</span>, served by nginx, which also passes API calls to the gateway.
       </p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th scope="col">Tab</th><th scope="col">What it is for</th></tr></thead>
+          <tbody>
+            <tr><td>Overview</td><td>Requests, cost, tokens, cache hits and latency over time, and the top models, providers and clients.</td></tr>
+            <tr><td>Requests</td><td>The request log, with filters and the details of each request.</td></tr>
+            <tr><td>Clients</td><td>Create client tokens, set their limits, disable or delete them.</td></tr>
+            <tr><td>Routes</td><td>Aliases and their targets.</td></tr>
+            <tr><td>Provider keys</td><td>Add, disable and delete keys, and add providers. Addresses of common services can be filled in for you.</td></tr>
+            <tr><td>Prices</td><td>The price of each model, including the provider's prompt cache.</td></tr>
+            <tr><td>Playground</td><td>Send a request and see which provider answered.</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <hr>
@@ -723,34 +971,28 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
     <!-- OBSERVABILITY -->
     <section id="observability">
       <h2>Observability</h2>
-
       <h3 id="metrics">Metrics</h3>
       <p>
-        The gateway exposes <span class="inline">/metrics</span> in Prometheus text format, behind an
-        admin token. Seven SwitchBoard metric families are defined in <span class="inline">core/metrics.py</span>,
-        alongside standard HTTP metrics contributed automatically by
-        <span class="inline">prometheus-fastapi-instrumentator</span>.
+        The gateway serves <span class="inline">/metrics</span> in Prometheus text format to admin tokens. Its own metrics are defined in <span class="inline">core/metrics.py</span>. <span class="inline">prometheus-fastapi-instrumentator</span> adds the standard HTTP ones.
       </p>
       <div class="tablewrap">
         <table>
           <thead><tr><th scope="col">Metric</th><th scope="col">Type</th><th scope="col">Labels</th><th scope="col">Description</th></tr></thead>
           <tbody>
-            <tr><td><code>switchboard_cache_hits_total</code></td><td>Counter</td><td>none</td><td>Semantic cache hits.</td></tr>
-            <tr><td><code>switchboard_cache_misses_total</code></td><td>Counter</td><td>none</td><td>Requests the cache did not answer, including streams and others that skip it.</td></tr>
-            <tr><td><code>switchboard_provider_requests_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>status</code></td><td>Requests per provider and key. Status is one of <code>success</code>, <code>rate_limited</code>, <code>auth_error</code>, <code>server_error</code>, <code>client_error</code>, <code>error</code>, <code>cancelled</code>.</td></tr>
-            <tr><td><code>switchboard_provider_latency_seconds</code></td><td>Histogram</td><td><code>provider</code></td><td>Provider latency. Buckets: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120s.</td></tr>
-            <tr><td><code>switchboard_key_switches_total</code></td><td>Counter</td><td>none</td><td>Times the router moved to a different key mid-request.</td></tr>
-            <tr><td><code>switchboard_tokens_processed_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>direction</code></td><td>Tokens processed per provider and key, split into <code>input</code> and <code>output</code>.</td></tr>
-            <tr><td><code>switchboard_active_keys</code></td><td>Gauge</td><td><code>provider</code></td><td>Enabled keys per provider, set at startup.</td></tr>
+            <tr><td><code>switchboard_requests_total</code></td><td>Counter</td><td><code>endpoint</code>, <code>status</code>, <code>cache</code></td><td>Requests to <code>/v1</code> by how they ended.</td></tr>
+            <tr><td><code>switchboard_cost_usd_total</code></td><td>Counter</td><td><code>provider</code>, <code>model</code></td><td>Estimated spend. Requests without a known price are not in it.</td></tr>
+            <tr><td><code>switchboard_time_to_first_token_seconds</code></td><td>Histogram</td><td><code>provider</code></td><td>Time until a streamed answer starts.</td></tr>
+            <tr><td><code>switchboard_cache_hits_total</code></td><td>Counter</td><td>none</td><td>Requests answered from the cache, exact or semantic.</td></tr>
+            <tr><td><code>switchboard_cache_misses_total</code></td><td>Counter</td><td>none</td><td>Requests the cache was asked about and could not answer. Requests that bypass it are not counted.</td></tr>
+            <tr><td><code>switchboard_provider_requests_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>status</code></td><td>Calls per provider and key. Status is <code>success</code>, <code>rate_limited</code>, <code>auth_error</code>, <code>server_error</code>, <code>client_error</code>, <code>error</code> or <code>cancelled</code>.</td></tr>
+            <tr><td><code>switchboard_provider_latency_seconds</code></td><td>Histogram</td><td><code>provider</code></td><td>How long successful provider calls took.</td></tr>
+            <tr><td><code>switchboard_key_switches_total</code></td><td>Counter</td><td>none</td><td>Times a request moved on to another key of the same target.</td></tr>
+            <tr><td><code>switchboard_fallbacks_total</code></td><td>Counter</td><td><code>from_provider</code>, <code>to_provider</code></td><td>Times a request moved on to another target of its alias.</td></tr>
+            <tr><td><code>switchboard_breaker_open</code></td><td>Gauge</td><td><code>provider</code></td><td>1 from when a breaker opens until a request succeeds again.</td></tr>
+            <tr><td><code>switchboard_tokens_processed_total</code></td><td>Counter</td><td><code>provider</code>, <code>key_label</code>, <code>direction</code></td><td>Tokens per provider and key. Direction is <code>input</code> or <code>output</code>.</td></tr>
+            <tr><td><code>switchboard_active_keys</code></td><td>Gauge</td><td><code>provider</code></td><td>Enabled keys per provider, counted at startup only. <code>/admin/providers</code> has the current number.</td></tr>
           </tbody>
         </table>
-      </div>
-      <div class="note">
-        <b>Two counting caveats.</b> <span class="inline">switchboard_active_keys</span> is populated
-        during the lifespan startup hook only, so it does not follow keys added later at runtime.
-        Query <span class="inline">/admin/providers</span> for live counts. And a cache
-        <em>hit</em> increments no provider metrics at all, which is exactly why the hit-rate panel
-        divides by hits + misses rather than by HTTP request count.
       </div>
 
       <h3 id="prometheus">Prometheus</h3>
@@ -782,29 +1024,60 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
 
       <h3 id="grafana">Grafana</h3>
       <p>
-        Both the Prometheus datasource and the dashboard are provisioned from
-        <span class="inline">grafana/provisioning/</span> at container start. There is nothing to
-        import by hand. The <b>Switchboard Gateway</b> dashboard carries nine panels:
+        The Prometheus data source and the <b>Switchboard Gateway</b> dashboard are set up from <span class="inline">grafana/provisioning/</span> when the container starts. The dashboard has 15 panels:
       </p>
       <div class="tablewrap">
         <table>
-          <thead><tr><th scope="col">Panel</th><th scope="col">Type</th><th scope="col">Query</th></tr></thead>
+          <thead><tr><th scope="col">Panel</th><th scope="col">Type</th><th scope="col">Metric</th></tr></thead>
           <tbody>
-            <tr><td>Cache Hit Rate</td><td>timeseries</td><td><code>rate(switchboard_cache_hits_total[5m]) / (rate(switchboard_cache_hits_total[5m]) + rate(switchboard_cache_misses_total[5m]))</code></td></tr>
-            <tr><td>Total Request Throughput</td><td>timeseries</td><td><code>rate(http_requests_total{handler="/v1/chat/completions"}[5m])</code></td></tr>
-            <tr><td>Total Requests</td><td>stat</td><td><code>http_requests_total{handler="/v1/chat/completions"}</code></td></tr>
+            <tr><td>Cache Hit Rate</td><td>timeseries</td><td><code>switchboard_cache_hits_total</code>, <code>switchboard_cache_misses_total</code></td></tr>
+            <tr><td>Total Request Throughput</td><td>timeseries</td><td><code>http_requests_total</code> for <code>/v1/chat/completions</code>, cache hits, provider calls</td></tr>
+            <tr><td>Total Requests</td><td>stat</td><td><code>http_requests_total</code> for <code>/v1/chat/completions</code></td></tr>
             <tr><td>Cache Hits</td><td>stat</td><td><code>switchboard_cache_hits_total</code></td></tr>
-            <tr><td>Provider Latency p50/p95/p99</td><td>timeseries</td><td><code>histogram_quantile(0.95, rate(switchboard_provider_latency_seconds_bucket[5m]))</code></td></tr>
-            <tr><td>Key Switches</td><td>stat</td><td><code>increase(switchboard_key_switches_total[1h])</code></td></tr>
+            <tr><td>Provider Latency p50/p95/p99</td><td>timeseries</td><td><code>switchboard_provider_latency_seconds_bucket</code></td></tr>
+            <tr><td>Key Switches</td><td>stat</td><td><code>switchboard_key_switches_total</code></td></tr>
             <tr><td>Active Keys</td><td>stat</td><td><code>switchboard_active_keys</code></td></tr>
-            <tr><td>Tokens Processed</td><td>timeseries</td><td><code>rate(switchboard_tokens_processed_total[5m])</code></td></tr>
-            <tr><td>Cache Hits vs Misses</td><td>timeseries</td><td><code>rate(switchboard_cache_hits_total[5m])</code>, <code>rate(switchboard_cache_misses_total[5m])</code></td></tr>
+            <tr><td>Tokens Processed</td><td>timeseries</td><td><code>switchboard_tokens_processed_total</code></td></tr>
+            <tr><td>Cache Hits vs Misses</td><td>timeseries</td><td><code>switchboard_cache_hits_total</code>, <code>switchboard_cache_misses_total</code></td></tr>
+            <tr><td>Spend per Hour</td><td>timeseries</td><td><code>switchboard_cost_usd_total</code></td></tr>
+            <tr><td>Requests by Status</td><td>timeseries</td><td><code>switchboard_requests_total</code></td></tr>
+            <tr><td>Time to First Token p50/p95</td><td>timeseries</td><td><code>switchboard_time_to_first_token_seconds_bucket</code></td></tr>
+            <tr><td>Fallbacks</td><td>timeseries</td><td><code>switchboard_fallbacks_total</code></td></tr>
+            <tr><td>Spend (24h)</td><td>stat</td><td><code>switchboard_cost_usd_total</code></td></tr>
+            <tr><td>Open Breakers</td><td>stat</td><td><code>switchboard_breaker_open</code></td></tr>
           </tbody>
         </table>
       </div>
       <p>
-        Skip both services entirely with <span class="inline">./setup.sh --minimal</span> if you only
-        want the gateway, Redis and the control panel.
+        <span class="inline">./setup.sh --minimal</span> leaves out Prometheus and Grafana.
+      </p>
+
+      <h3 id="alerts">Alerts</h3>
+      <p>
+        Set <span class="inline">ALERT_WEBHOOK_URL</span> to an incoming webhook that accepts <span class="inline">{"text": "..."}</span>, as Slack's do. The gateway then posts a message when:
+      </p>
+      <ul>
+        <li>a provider refuses a key and the key is disabled;</li>
+        <li>a provider has no usable key left;</li>
+        <li>a provider's circuit breaker opens, and when the provider answers again;</li>
+        <li>a client token has used 80% or 100% of its budget.</li>
+      </ul>
+      <p>
+        The same message is sent at most once an hour, and a budget message once per budget period, unless the gateway restarts. Messages never contain keys, tokens or a provider's error text. To test the webhook:
+      </p>
+      <div class="code">
+        <div class="code__bar"><span class="code__lang">bash</span><button class="code__copy" type="button">Copy</button></div>
+<pre><code><span class="t-cmd">curl</span> -X POST http://localhost:8000/admin/alerts/test -H <span class="t-str">"Authorization: Bearer $ADMIN_TOKEN"</span></code></pre>
+      </div>
+
+      <h3 id="logs">Logs</h3>
+      <p>
+        The gateway logs to standard output. <span class="inline">LOG_FORMAT=json</span> writes one JSON object per line.
+      </p>
+
+      <h3 id="benchmark">Overhead</h3>
+      <p>
+        To see what the gateway adds to a request on your machine, run <span class="inline">python scripts/benchmark.py</span>. It compares a mock provider called directly with the same provider called through a real gateway.
       </p>
     </section>
 
@@ -814,24 +1087,21 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
     <section id="architecture">
       <h2>Architecture</h2>
       <p>
-        The gateway is a single FastAPI process. Redis, Prometheus, Grafana and the nginx control
-        panel are sibling containers on the Compose network. Configuration state lives in a SQLite
-        file on a named volume, <span class="inline">switchboard-data</span>.
-      </p>
-      <p>
-        A full request walkthrough with a diagram is on the
-        <a href="index.html#architecture">home page</a>. The lifecycle in detail:
+        The gateway is one FastAPI process. Redis, Prometheus, Grafana and the dashboard's nginx are separate containers on the Compose network. State is kept in a SQLite file on the volume <span class="inline">switchboard-data</span>. There is a diagram on the <a href="index.html#architecture">home page</a>.
       </p>
 
       <h3 id="lifecycle">Request lifecycle</h3>
+      <p>
+        Every chat request takes the same path, <span class="inline">complete()</span> in <span class="inline">gateway/completions.py</span>, whichever API it arrived through. The endpoints only translate.
+      </p>
       <ol class="plain">
-        <li><b>Authentication and validation.</b> The bearer token is checked, then the body is parsed into <span class="inline">ChatCompletionRequest</span>.</li>
-        <li><b>Cache read.</b> Streams and requests with tools or content parts skip the cache. For the rest, message contents are joined into one string and embedded. Every key under <span class="inline">nexus:cache:*</span> is fetched; entries for the same model, provider and parameters are scored by cosine similarity, and the best score is kept.</li>
-        <li><b>Hit.</b> At <span class="inline">≥ 0.90</span> the stored <span class="inline">ChatCompletionResponse</span> is returned with <span class="inline">X-Cache: HIT</span> and the similarity score. No provider is contacted. A failure anywhere in this path is logged as a warning and treated as a miss; the cache can never take the gateway down.</li>
-        <li><b>Miss.</b> <span class="inline">CACHE_MISSES</span> increments and the router resolves the provider, rejecting an unknown name, loads every enabled key for it, and starts with the best-quota key.</li>
-        <li><b>Provider call.</b> The adapter posts over HTTPX and maps the vendor's reply onto the unified schema. Anthropic requests are translated: system messages become the top-level <span class="inline">system</span> field, and tools, tool results and images are converted both ways.</li>
-        <li><b>Bookkeeping.</b> <span class="inline">x-ratelimit-*</span> headers update the key's row, an absolute reset timestamp is computed from Groq-style durations such as <span class="inline">1m6s</span>, per-minute usage buckets increment, and the four provider metrics record the outcome.</li>
-        <li><b>Cache write.</b> The response is stored with its embedding and the model, provider and parameters it was made with, for one hour. A write failure is logged and the response is still returned.</li>
+        <li><b>Authentication and validation.</b> The token is looked up, then the body is checked and translated to the internal request.</li>
+        <li><b>Prepare.</b> The alias, or the provider and model, is settled, so that two spellings of one request count as the same.</li>
+        <li><b>Limits.</b> The token's allowed models, budget and per-minute limits are checked, before anything can cost money.</li>
+        <li><b>Cache.</b> An exact match is looked up first, then a semantic one. A hit returns here. Any failure counts as a miss.</li>
+        <li><b>Router.</b> Targets and keys are tried in order until one answers. See <a href="#routing">Routing &amp; fallback</a>.</li>
+        <li><b>Cache store.</b> A complete answer is stored.</li>
+        <li><b>Request log.</b> One row is written, however the request ended, and the token's usage is counted.</li>
       </ol>
 
       <h3 id="storage">Storage</h3>
@@ -839,17 +1109,18 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
         <table>
           <thead><tr><th scope="col">Table</th><th scope="col">Holds</th></tr></thead>
           <tbody>
-            <tr><td><code>api_keys</code></td><td>Encrypted key, provider, label, enabled flag, remaining tokens/requests, reset timestamps, last use.</td></tr>
+            <tr><td><code>api_keys</code></td><td>Encrypted provider keys, labels, remaining quota and reset times.</td></tr>
             <tr><td><code>provider_config</code></td><td>Name and base URL of each provider you added.</td></tr>
-            <tr><td><code>key_usage_buckets</code></td><td>Per-key, per-minute request and token counts. Cascade-deleted with the key; pruned past 25 hours.</td></tr>
+            <tr><td><code>key_usage_buckets</code></td><td>Requests and tokens per key and minute, for 25 hours.</td></tr>
+            <tr><td><code>client_keys</code></td><td>Hashes of client tokens, and their limits.</td></tr>
+            <tr><td><code>model_routes</code></td><td>Aliases and their targets.</td></tr>
+            <tr><td><code>model_prices</code></td><td>Prices per million tokens.</td></tr>
+            <tr><td><code>request_log</code></td><td>One row per request, without prompt or reply text.</td></tr>
           </tbody>
         </table>
       </div>
       <p>
-        The connection is a singleton in WAL mode with a 5-second busy timeout and foreign keys on,
-        so concurrent async tasks don't collide. The schema is created idempotently at startup and a
-        lightweight migration adds <span class="inline">rate_limit_resets_at</span> to databases
-        created before it existed.
+        SQLite runs in WAL mode with foreign keys on. Tables are created, and older databases upgraded, at startup.
       </p>
     </section>
 
@@ -877,26 +1148,36 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
         <table>
           <thead><tr><th scope="col">File</th><th scope="col">Covers</th></tr></thead>
           <tbody>
+            <tr><td><code>tests/test_abuse.py</code></td><td>What a hostile or careless caller must not be able to do.</td></tr>
+            <tr><td><code>tests/test_admin_api.py</code></td><td>Admin endpoints for keys and providers.</td></tr>
+            <tr><td><code>tests/test_alerts.py</code></td><td>Webhook alerts.</td></tr>
+            <tr><td><code>tests/test_analytics.py</code></td><td>The request log, prices and analytics.</td></tr>
             <tr><td><code>tests/test_auth.py</code></td><td>Token parsing and the two scopes.</td></tr>
-            <tr><td><code>tests/test_admin_api.py</code></td><td>Admin CRUD endpoints.</td></tr>
-            <tr><td><code>tests/test_key_manager.py</code></td><td>Encryption, rotation, rate-limit parsing.</td></tr>
-            <tr><td><code>tests/test_routing.py</code></td><td>Router failover and key selection.</td></tr>
-            <tr><td><code>tests/test_semantic_cache.py</code></td><td>Embedding-based cache logic.</td></tr>
-            <tr><td><code>tests/test_provider_routing.py</code></td><td>Provider selection via the request body.</td></tr>
-            <tr><td><code>tests/test_custom_providers.py</code></td><td>Adding, using and deleting custom providers.</td></tr>
+            <tr><td><code>tests/test_cache.py</code></td><td>The cache over HTTP, against a real <code>redis-server</code>. Skipped if none is installed.</td></tr>
             <tr><td><code>tests/test_chat_parameters.py</code></td><td>Tools, content parts, parameter forwarding, Anthropic translation.</td></tr>
-            <tr><td><code>tests/test_streaming.py</code></td><td>SSE streaming, mid-stream failures, client disconnects.</td></tr>
-            <tr><td><code>tests/test_usage_tracking.py</code></td><td>Per-key usage buckets and aggregation.</td></tr>
-            <tr><td><code>tests/test_token_exhaustion.py</code></td><td>The key-rotation load generator.</td></tr>
+            <tr><td><code>tests/test_clients.py</code></td><td>Client tokens and their limits.</td></tr>
+            <tr><td><code>tests/test_config.py</code></td><td>Setting ranges and unknown names in <code>.env</code>.</td></tr>
+            <tr><td><code>tests/test_custom_providers.py</code></td><td>Adding, using and deleting providers.</td></tr>
+            <tr><td><code>tests/test_dashboard.py</code></td><td>Common mistakes in the dashboard's files.</td></tr>
             <tr><td><code>tests/test_docs.py</code></td><td>That the docs match the code.</td></tr>
+            <tr><td><code>tests/test_key_manager.py</code></td><td>Encryption, key order, rate-limit parsing.</td></tr>
+            <tr><td><code>tests/test_messages.py</code></td><td><code>/v1/messages</code>, translated for other providers.</td></tr>
+            <tr><td><code>tests/test_models.py</code></td><td><code>/v1/models</code> and <code>/v1/embeddings</code>.</td></tr>
+            <tr><td><code>tests/test_native_messages.py</code></td><td><code>/v1/messages</code>, passed through to Anthropic.</td></tr>
+            <tr><td><code>tests/test_ops.py</code></td><td>Startup, readiness, JSON logs, the container entrypoint and the mock provider.</td></tr>
+            <tr><td><code>tests/test_provider_routing.py</code></td><td>Provider selection from the request body.</td></tr>
+            <tr><td><code>tests/test_responses.py</code></td><td><code>/v1/responses</code>.</td></tr>
+            <tr><td><code>tests/test_routes.py</code></td><td>Aliases, fallback and circuit breakers.</td></tr>
+            <tr><td><code>tests/test_routing.py</code></td><td>Key selection and switching.</td></tr>
+            <tr><td><code>tests/test_semantic_cache.py</code></td><td>What the cache may answer with, using fake embeddings.</td></tr>
+            <tr><td><code>tests/test_streaming.py</code></td><td>Streams, failures part-way, client disconnects.</td></tr>
+            <tr><td><code>tests/test_token_exhaustion.py</code></td><td>The key-rotation load generator.</td></tr>
+            <tr><td><code>tests/test_usage_tracking.py</code></td><td>Usage per key.</td></tr>
           </tbody>
         </table>
       </div>
       <div class="note">
-        <b>Writing new tests:</b> no API key or Redis is needed.
-        <span class="inline">tests/conftest.py</span> sets up a temporary database, secrets and tokens
-        before anything imports the application, and has fixtures for authenticated clients and for a
-        fake provider network.
+        <b>No provider key is needed.</b> <span class="inline">tests/conftest.py</span> sets up a temporary database, secrets and tokens before anything imports the application, and has fixtures for authenticated clients and a fake provider network.
       </div>
     </section>
 
@@ -909,43 +1190,42 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
         <div class="code__bar"><span class="code__lang">tree</span><button class="code__copy" type="button">Copy</button></div>
 <pre><code>switchboard/
 ├── gateway/
-│   ├── main.py                 <span class="t-com"># FastAPI app, lifespan, /v1/chat/completions</span>
-│   ├── admin.py                <span class="t-com"># Admin API router (/admin/*)</span>
-│   └── auth.py                 <span class="t-com"># Bearer tokens, two scopes</span>
+│   ├── main.py               <span class="t-com"># FastAPI app, startup, health checks</span>
+│   ├── completions.py        <span class="t-com"># The path of every request; chat completions</span>
+│   ├── messages.py           <span class="t-com"># Anthropic Messages API</span>
+│   ├── responses.py          <span class="t-com"># OpenAI Responses API</span>
+│   ├── models.py             <span class="t-com"># Models and embeddings</span>
+│   ├── auth.py               <span class="t-com"># Tokens and the two scopes</span>
+│   ├── limits.py             <span class="t-com"># Rate limits, budgets, allowed models</span>
+│   ├── errors.py             <span class="t-com"># Errors in OpenAI's shape</span>
+│   └── admin*.py             <span class="t-com"># Admin API</span>
 ├── core/
-│   ├── config.py               <span class="t-com"># Pydantic settings (env vars)</span>
-│   ├── database.py             <span class="t-com"># SQLite schema, custom providers, usage buckets</span>
-│   ├── key_manager.py          <span class="t-com"># Key CRUD, Fernet, rate-limit ledger</span>
-│   ├── metrics.py              <span class="t-com"># Prometheus metric definitions</span>
-│   └── schemas.py              <span class="t-com"># Pydantic request/response models</span>
+│   ├── config.py             <span class="t-com"># Settings</span>
+│   ├── database.py           <span class="t-com"># SQLite schema</span>
+│   ├── key_manager.py        <span class="t-com"># Provider keys: encryption, order, quota</span>
+│   ├── client_keys.py        <span class="t-com"># Client tokens and spend</span>
+│   ├── routes.py             <span class="t-com"># Aliases</span>
+│   ├── pricing.py            <span class="t-com"># Prices and cost</span>
+│   ├── request_log.py        <span class="t-com"># One row per request</span>
+│   ├── alerts.py             <span class="t-com"># Webhook alerts</span>
+│   ├── metrics.py            <span class="t-com"># Prometheus metrics</span>
+│   └── schemas.py            <span class="t-com"># Internal request and response models</span>
 ├── routing/
-│   └── router.py               <span class="t-com"># Key-availability routing + failover</span>
-├── providers/
-│   ├── base.py                 <span class="t-com"># Abstract LLMProvider interface</span>
-│   ├── openai_compat.py        <span class="t-com"># Shared by Groq, Google and custom providers</span>
-│   ├── groq_provider.py
-│   ├── google_provider.py
-│   └── anthropic_provider.py
-├── cache/
-│   └── redis_client.py         <span class="t-com"># Semantic cache (embeddings + Redis)</span>
-├── vis/
-│   ├── index.html              <span class="t-com"># Static control panel</span>
-│   ├── default.conf.template   <span class="t-com"># nginx reverse proxy to the gateway</span>
-│   └── Dockerfile
-├── prometheus/prometheus.yml
-├── grafana/
-│   ├── dashboards/             <span class="t-com"># Pre-built dashboard JSON</span>
-│   └── provisioning/           <span class="t-com"># Datasource + dashboard provisioning</span>
-├── site/                       <span class="t-com"># This documentation site</span>
-├── docs/                       <span class="t-com"># Reference documentation</span>
-├── scripts/                    <span class="t-com"># Hardening check, load generator</span>
+│   ├── router.py             <span class="t-com"># Targets, keys and failover</span>
+│   └── breaker.py            <span class="t-com"># Circuit breakers</span>
+├── providers/                <span class="t-com"># One adapter per provider type</span>
+├── cache/redis_client.py     <span class="t-com"># Response cache</span>
+├── vis/                      <span class="t-com"># Dashboard and its nginx</span>
+├── prometheus/               <span class="t-com"># Scrape configuration</span>
+├── grafana/                  <span class="t-com"># Dashboard and data source</span>
+├── scripts/                  <span class="t-com"># Demo, mock provider, benchmark, checks</span>
+├── site/                     <span class="t-com"># This website</span>
+├── docs/                     <span class="t-com"># Reference documentation</span>
 ├── tests/
-├── .env.example                <span class="t-com"># Every setting, with comments</span>
+├── .env.example              <span class="t-com"># Every setting, with comments</span>
 ├── docker-compose.yml
 ├── Dockerfile
-├── requirements.txt
-├── requirements-dev.txt
-└── setup.sh</code></pre>
+└── setup.sh                  <span class="t-com"># Installer</span></code></pre>
       </div>
     </section>
 
@@ -955,44 +1235,36 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
     <section id="limits">
       <h2>Limitations</h2>
       <p>
-        Known constraints, stated plainly so you can decide
-        where this fits.
+        Known constraints, so you can decide where this fits.
+      </p>
+
+      <h3 id="limit-process">One gateway process</h3>
+      <p>
+        Per-minute limits and circuit breakers are kept in memory, and SQLite allows one writer. Run a single gateway process per database. A restart resets the per-minute limits and the breakers.
       </p>
 
       <h3 id="limit-streaming">A stream cannot switch keys once it has started</h3>
       <p>
-        <span class="inline">stream: true</span> returns server-sent events in the OpenAI chunk
-        format, ending with <span class="inline">data: [DONE]</span>. Key failover happens only
-        before the first chunk. If the provider fails after that, or stops without a finish reason,
-        the stream ends with an <span class="inline">error</span> event
-        and no <span class="inline">[DONE]</span>, and the client has to retry. Streams bypass the
-        semantic cache.
+        If the provider fails after the first part of an answer, or stops without a finish reason, the stream ends with an <span class="inline">error</span> event and without the usual end marker (<span class="inline">data: [DONE]</span> for chat completions). The client has to retry.
       </p>
 
-      <h3 id="limit-cache">Cache lookup is a linear scan</h3>
+      <h3 id="limit-budget">Budgets are close, not exact</h3>
       <p>
-        Retrieval calls <span class="inline">KEYS nexus:cache:*</span> and then fetches and scores
-        every entry in Python. Cost grows linearly with cache size, and
-        <span class="inline">KEYS</span> blocks Redis while it runs. The source calls this out as an
-        MVP choice: a vector index, Redis Stack or a dedicated vector database, is the
-        intended replacement.
+        A long reply can pass a token's limit, and costs are estimates from the price list. Prices that depend on the size of the prompt are not modelled. See <a href="#budget-accuracy">How exact the limits are</a>.
       </p>
 
-      <h3 id="limit-rate">No per-caller rate limiting</h3>
+      <h3 id="limit-breaker">Callers can affect each other</h3>
       <p>
-        A valid client token can use up your entire provider quota. Tokens decide who may call the
-        gateway, not how much.
+        All callers share the provider keys and the breakers. A caller whose requests make a provider answer with 5xx can open its breaker for the cooldown. Refused requests still add a row to the request log.
       </p>
 
       <h3 id="limit-misc">Smaller things</h3>
       <ul>
-        <li><span class="inline">switchboard_active_keys</span> is set once at startup and does not track keys added later.</li>
-        <li>Claude's thinking is not returned, so it cannot be sent back between tool calls.</li>
-        <li><span class="inline">get_cost_per_token</span> exists on the provider interface but returns rough estimates for Groq and zeros elsewhere; nothing consumes it yet.</li>
-        <li>The gateway container runs as root.</li>
-        <li>SQLite allows one writer, so run a single gateway instance per database.</li>
-        <li>The cache key prefix is still <span class="inline">nexus:cache:</span>, a leftover from an earlier name.</li>
-        <li>Provider requests use a fixed HTTPX timeout, 30 seconds to connect and 120 seconds without receiving data, that is not configurable.</li>
+        <li>Claude's thinking is returned only on <span class="inline">/v1/messages</span>.</li>
+        <li>The semantic cache compares a question with at most 256 earlier ones that share its context. The oldest are forgotten first.</li>
+        <li><span class="inline">switchboard_active_keys</span> is set once at startup.</li>
+        <li>Quota is known per key, not per model.</li>
+        <li>Provider timeouts are fixed: 30 seconds to connect and 120 seconds without receiving data.</li>
       </ul>
 
       <h3 id="license">License &amp; contributing</h3>
@@ -1020,8 +1292,8 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
       <div>
         <div class="foot__brand">SwitchBoard</div>
         <p class="foot__blurb">
-          A multi-provider LLM operations gateway with semantic caching, automatic key rotation
-          and production-grade observability. Self-hosted, always.
+          A self-hosted LLM gateway with client budgets, failover between keys and providers,
+          a response cache and cost tracking.
         </p>
       </div>
       <div>
@@ -1030,6 +1302,8 @@ ADMIN_TOKEN=<span class="t-str">"your-admin-token"</span>
           <li><a href="#quickstart">Quickstart</a></li>
           <li><a href="#local">Local development</a></li>
           <li><a href="#usage">Usage</a></li>
+          <li><a href="#clients">Clients &amp; budgets</a></li>
+          <li><a href="#routing">Routing &amp; fallback</a></li>
           <li><a href="#configuration">Configuration</a></li>
           <li><a href="#admin">Admin API</a></li>
           <li><a href="#observability">Observability</a></li>
