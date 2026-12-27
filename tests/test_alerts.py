@@ -94,7 +94,8 @@ async def test_a_breaker_reports_only_its_changes(hook):
     assert 'Provider "groq" is down' in down
     breaker.succeeded()
     breaker.succeeded()
-    assert await hook.received() == ['Provider "groq" is answering again.']
+    [text] = await hook.received()
+    assert text.startswith('Provider "groq" is answering again.')
 
 
 @pytest.mark.asyncio

@@ -53,7 +53,8 @@ class Breaker:
     def succeeded(self) -> None:
         if self._retry_at is not None:
             alerts.send(f"recovered:{self.provider}",
-                        f'Provider "{self.provider}" is answering again.')
+                        f'Provider "{self.provider}" is answering again. If it goes down again '
+                        "within an hour of the last alert, there will be no new one.")
         self.failures = 0
         self._retry_at = self._probe = None
         BREAKER_OPEN.labels(provider=self.provider).set(0)
